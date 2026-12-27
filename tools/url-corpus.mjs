@@ -1,32 +1,6 @@
-// URL-injection corpus harness — runs every entry in url-corpus.data.mjs through the REAL
-// file-injector.ts (same jiti+alias harness as url-injection.test.mjs) with REAL network fetches.
-// NOT part of `npm test`. Run manually:  node tools/url-corpus.mjs [--cat <cat>] [--verbose]
-//
-// For each URL it calls injectFiles("#<url>", [], {cwd:tmp}, false, true, noop) in a FRESH state,
-// captures outcome (injected? blocks? images? detail kind? notify?), grades it against `expected`
-// (see vocabulary in url-corpus.data.mjs), and prints a per-category + grand summary. Network
-// failures (ECONNRESET etc.) are graded "netfail" and never crash the run.
-import { execSync } from "node:child_process";
-import * as path from "node:path";
 import * as os from "node:os";
 import * as fsSync from "node:fs";
-import { fileURLToPath } from "node:url";
 import { CORPUS } from "./url-corpus.data.mjs";
-
-// ── load the real extension via pi's nested jiti (identical alias map to the test harness) ──
-const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const REPO = path.resolve(SCRIPT_DIR, "..");
-const PIPKG = process.env.HOME + "/.local/lib/node_modules/@earendil-works/pi-coding-agent";
-if (!fsSync.existsSync(PIPKG + "/dist/index.js")) throw new Error("pi package not found at " + PIPKG);
-const { createJiti } = await import(PIPKG + "/node_modules/jiti/lib/jiti.mjs");
-const jiti = createJiti(import.meta.url, {
-  alias: {
-    "@earendil-works/pi-coding-agent": PIPKG + "/dist/index.js",
-    "@earendil-works/pi-ai": PIPKG + "/node_modules/@earendil-works/pi-ai/dist/compat.js",
-    "@earendil-works/pi-tui": PIPKG + "/node_modules/@earendil-works/pi-tui/dist/index.js",
-  },
-});
-const mod = await jiti.import(path.join(REPO, "file-injector.ts"));
 
 // ── CLI ──
 const argv = process.argv.slice(2);

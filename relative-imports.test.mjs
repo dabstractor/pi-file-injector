@@ -1,54 +1,10 @@
-// relative-imports.test.mjs — regression suite for file-relative markdown imports + first-level bare-@.
-//
-// WHY THIS FILE EXISTS
-//   Two classes of bug were reported against `#@file` markdown transitive imports. Both are pinned here
-//   as hard regression guards so they can never come back:
-//
-//   BUG CLASS 1 — RELATIVE RESOLUTION. Every `[#]@path` inside a delivered `.md`/`.markdown` must resolve
-//     relative to THAT file's directory (dirname(abs)), NEVER relative to ctx.cwd. So
-//     `Read #@directory/otherdir/some/file.md` whose body contains `#@file2.md` must look in
-//     `./directory/otherdir/some/file2.md`, NOT in `./file2.md`. (Absolute / tilde imports inside a
-//     markdown are ignored and left verbatim — markdown is relative-only.)
-//
-//   BUG CLASS 2 — FIRST-LEVEL BARE-@. With `markdownBareAtImports: true`, a bare `@path` (no `#`) must be
-//     honored in EVERY delivered markdown file — including the FIRST one (the file the top-level `#@`
-//     token points at), and at every depth thereafter. The reported symptom was an asymmetry: the first
-//     imported file's bare `@` was ignored while deeper files' bare `@` worked. (The top-level USER PROMPT
-//     always requires full `#@` — that is NOT in dispute and is pinned as a regression guard in Group E.)
-//
-// LAYERS
-//   A. resolveImportPath  — the resolution primitive (baseDir-relative, exact→.md→.markdown ladder).
-//   B. scanTokens         — baseDir-parameterized scanning + the bare-@ union + relative-only/code guards.
-//   C. injectFiles        — end-to-end relative resolution (the realistic path; BUG CLASS 1).
-//   D. injectFiles+handler — first-level bare-@ at every depth (BUG CLASS 2), incl. the real input handler
-//                            with a hermetic project config (proves the config→bareAt→state wiring).
-//   E. regression guards  — top-level behavior is unchanged (cwd-relative, #@-only, abs/tilde allowed).
-//
-// RUN
-//   node ./relative-imports.test.mjs      # exits 0 on success, 1 on any failure.
-//
-// Each case builds a FRESH tmp tree with UNIQUE content markers per file so an assertion can tell
 // EXACTLY which physical file was chosen (file-relative vs cwd-relative). No case depends on the real
 // `~/.pi/agent` config — the handler cases write a project-local `.pi/file-injector.json` into the tmp repo.
 
-import { execSync } from "node:child_process";
+import { mod } from "./scripts/load-extension.mjs";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { fileURLToPath } from "node:url";
-
-// ── load the REAL committed extension exactly like the main suite does ──
-const PIPKG = execSync("npm root -g").toString().trim() + "/@earendil-works/pi-coding-agent";
-const { createJiti } = await import(PIPKG + "/node_modules/jiti/lib/jiti.mjs");
-const jiti = createJiti(import.meta.url, {
-  alias: {
-    "@earendil-works/pi-coding-agent": PIPKG + "/dist/index.js",
-    "@earendil-works/pi-ai": PIPKG + "/node_modules/@earendil-works/pi-ai/dist/compat.js",
-    "@earendil-works/pi-tui": PIPKG + "/node_modules/@earendil-works/pi-tui/dist/index.js",
-  },
-});
-const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const mod = await jiti.import(path.resolve(SCRIPT_DIR, "file-injector.ts"));
 
 // ── tiny assertion harness (zero-dep, matches the repo convention) ──
 let passed = 0, failed = 0;

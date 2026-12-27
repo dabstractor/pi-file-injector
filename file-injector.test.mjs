@@ -1,101 +1,3 @@
-// file-injector.test.mjs — Model-free acceptance harness for the `#@file` injection extension.
-//
-// WHAT THIS IS
-//   A standalone, zero-dependency Node ESM script (the project's "standalone .mjs gate" convention —
-//   no test framework is configured in this repo). It imports the REAL committed `./file-injector.ts`
-//   through Pi's own loader mechanism (jiti + the same `alias` map Pi's extension loader uses), spins
-//   up tiny temp fixtures, runs ~25 named assertions covering all 14 PRD §11 acceptance cases + the
-//   §10 edge cases + the 3 handler guards + the headless/notify path, prints a 14-row pass/fail
-//   matrix, and exits 0 iff every model-free assertion is green.
-//
-// WHY IT EXISTS
-//   PRD §11 is literally a "Manual test matrix" that today requires a human driving the TUI / a real
-//   model for every case. 12 of the 14 cases are deterministic structural properties (block format,
-//   token-presence, regex no-match, guard returns, image merge) that an automated gate can assert
-//   instantly and re-runably. The 2 genuinely-live cases (#12 `-p`, #13 end-to-end parity) are
-//   printed as exact `pi ...` commands to run manually and do NOT affect the exit code (keeps the
-//   gate hermetic: no model API key, no Pi process, no network).
-//
-// RUN
-//   node ./file-injector.test.mjs      # from the repo root; exits 0 on success, 1 on any failure.
-
-import { execSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
-import * as path from "node:path";
-import * as os from "node:os";
-import * as fsSync from "node:fs";
-import { promises as fs } from "node:fs";
-
-// ──────────────────────────────────────────────────────────────────────────────
-// 1. Resolve the GLOBAL pi package root (it is NOT resolvable from the project cwd).
-//    Verified: `npm root -g` → the dir containing `@earendil-works/pi-coding-agent`.
-// ──────────────────────────────────────────────────────────────────────────────
-function resolvePiPackageRoot() {
-  let npmRoot;
-  try {
-    npmRoot = execSync("npm root -g").toString().trim();
-  } catch (e) {
-    throw new Error(`Could not run 'npm root -g' to locate the global pi package: ${e.message}`);
-  }
-  const PIPKG = npmRoot + "/@earendil-works/pi-coding-agent";
-  if (!fsSync.existsSync(PIPKG + "/dist/index.js")) {
-    throw new Error(
-      `Global pi package not found at ${PIPKG}/dist/index.js. ` +
-        `Ensure @earendil-works/pi-coding-agent is installed globally.`,
-    );
-  }
-  return PIPKG;
-}
-
-const PIPKG = resolvePiPackageRoot();
-
-// ──────────────────────────────────────────────────────────────────────────────
-// 2. Load jiti (nested inside pi) by ABSOLUTE dynamic import, then give it the alias map
-//    Pi's own extension loader uses. Bare `import { createJiti } from "jiti"` FAILS here — jiti is
-//    nested and not resolvable from arbitrary dirs. This is THE load-bearing mechanism (verified).
-// ──────────────────────────────────────────────────────────────────────────────
-const jitiLib = PIPKG + "/node_modules/jiti/lib/jiti.mjs";
-const { createJiti } = await import(jitiLib);
-const jiti = createJiti(import.meta.url, {
-  alias: {
-    "@earendil-works/pi-coding-agent": PIPKG + "/dist/index.js",
-    "@earendil-works/pi-ai": PIPKG + "/node_modules/@earendil-works/pi-ai/dist/compat.js",
-    "@earendil-works/pi-tui": PIPKG + "/node_modules/@earendil-works/pi-tui/dist/index.js",
-  },
-});
-
-// ──────────────────────────────────────────────────────────────────────────────
-// 3. Import the REAL committed extension (resolve relative to THIS script → cwd-independent).
-// ──────────────────────────────────────────────────────────────────────────────
-const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const TS_PATH = path.resolve(SCRIPT_DIR, "file-injector.ts");
-const mod = await jiti.import(TS_PATH);
-
-// ──────────────────────────────────────────────────────────────────────────────
-// 4. Tiny assertion harness (the project has no test runner; bare helper matches the zero-deps ethos).
-// ──────────────────────────────────────────────────────────────────────────────
-let passed = 0;
-let failed = 0;
-const matrixRows = []; // {n, name, status, detail} — status: PASS | FAIL | INTEGRATION
-
-function assert(cond, msg) {
-  if (!cond) throw new Error(msg);
-}
-
-/**
- * Run one model-free assertion block. The block throws on failure (caught here).
- * Prints ✓/✗ + the case number + name, and records a matrix row.
- * `n` is the PRD §11 case number (1–14); `name` is the short label.
- */
-async function runCase(n, name, fn) {
-  try {
-    await fn();
-    passed++;
-    matrixRows.push({ n, name, status: "PASS" });
-    console.log(`  ✓ case ${n}: ${name}`);
-  } catch (e) {
-    failed++;
-    matrixRows.push({ n, name, status: "FAIL", detail: e.message });
     console.log(`  ✗ case ${n}: ${name}\n      → ${e.message}`);
   }
 }
@@ -1091,6 +993,28 @@ await runCase("A2", "A2 — #@ autocomplete: stale prefix never duplicates/garbl
   check(typed, "", "#@~/.local/share/", "#@~/.local/s", typed);
   // Cursor no longer in a #@ token → change nothing.
   check("#@/tmp hello", "", "#@/tmp/", "#@/t", "#@/tmp hello");
+});
+
+// Exercise Pi's own insertion rules (file spacing, directory continuation and quoting).
+await runCase("A3", "A3 — plain @ autocomplete: guard stale menus and preserve native insertion", async () => {
+  const { CombinedAutocompleteProvider } = await jiti.import("@earendil-works/pi-tui");
+  let provider;
+  await captureHandler("session_start").cb({}, { cwd: TMPDIR, ui: {
+    addAutocompleteProvider: (wrap) => { provider = wrap(new CombinedAutocompleteProvider([], TMPDIR)); },
+  } });
+  const check = (before, prefix, value, expected, after = "") => {
+    const result = provider.applyCompletion([before + after], 0, before.length, { value, label: value }, prefix);
+    assert(result.lines[0] === expected + after && result.cursorCol === expected.length,
+      `${before} + ${prefix}: got ${JSON.stringify(result)}`);
+  };
+  check("See @/tmp", "@/t", "@/tmp/", "See @/tmp/", " please");
+  check("@~/.local/share/skills/", "@~/.local/s", "@~/.local/share/", "@~/.local/share/skills/");
+  check("@/tmp hello", "@/t", "@/tmp/", "@/tmp hello");
+  check("user@/tmp", "@/t", "@/tmp/", "user@/tmp");
+  check("#@/tmp", "@/t", "@/tmp/", "#@/tmp");
+  check("See @src/in", "@src/i", "@src/index.ts", "See @src/index.ts ");
+  check('@"my fi', '@"my', '@"my file.ts"', '@"my file.ts" ');
+  check("@idx", "@idx", "@src/index.ts", "@src/index.ts "); // fresh fuzzy match
 });
 
 // ── PAGED DELIVERY (PRD §5.5) — budget-aware inline-vs-paged ────────────────────────────
@@ -2626,10 +2550,10 @@ await runCase("DELIV-6", "multi-file: r.blocks.length===2 AND r.details.length==
 // TEST SEAM (pi-tui, grounded in source): Box.children is PUBLIC (Component[]) → inspect children[i] directly.
 // Text.text is PRIVATE → read via Text.render(width): string[]. The renderer builds new Text(s,0,0) (padding 0),
 // so child.render(W).join("\n") = the content (wrapped to W, right-padded with spaces, NO margins). W=2000 → no wrap.
-// highlightCode returns PLAIN text (probed) → body includes-checks are ANSI-safe TODAY.
 const REND_THEME = { fg: (_k, t) => t, bg: (_k, t) => t, bold: (t) => t };
 const REND_W = 2000;
-const textOf = (child) => child.render(REND_W).join("\n"); // generous width → no wrapping; trailing pad is harmless for .includes()
+// Compare visible file content, not the ANSI styles inserted by Pi's syntax highlighter.
+const textOf = (child) => stripVTControlCharacters(child.render(REND_W).join("\n"));
 
 // REND-1 — COLLAPSED SINGLE FILE (§11 #33). One read line; includes "read" + the path.
 await runCase("REND-1", "collapsed single text file: Box has children; [0] includes 'read' + path", async () => {
@@ -2696,7 +2620,7 @@ await runCase("REND-6", "expanded text file: more children than collapsed; body 
   const expanded = mod.renderInjectedMessage(msg, { expanded: true }, REND_THEME);
   assert(expanded.children.length > collapsed.children.length,
     `expanded must render the body below the read line (more children); collapsed=${collapsed.children.length} expanded=${expanded.children.length}`);
-  // the body child (last) carries the file content — PLAIN text (highlightCode returns no ANSI today)
+  // The last child carries the file content, regardless of syntax highlighting.
   const body = textOf(expanded.children[expanded.children.length - 1]);
   assert(body.includes("hello world"), `the expanded body child carries the file content, got ${JSON.stringify(body.slice(0, 60))}`);
 });

@@ -1,19 +1,6 @@
-import { execSync } from "node:child_process";
+import { mod } from "./scripts/load-extension.mjs";
 import { existsSync, readFileSync } from "node:fs";
 import * as path from "node:path";
-import { fileURLToPath } from "node:url";
-
-const PIPKG = execSync("npm root -g").toString().trim() + "/@earendil-works/pi-coding-agent";
-const { createJiti } = await import(PIPKG + "/node_modules/jiti/lib/jiti.mjs");
-const jiti = createJiti(import.meta.url, {
-  alias: {
-    "@earendil-works/pi-coding-agent": PIPKG + "/dist/index.js",
-    "@earendil-works/pi-ai": PIPKG + "/node_modules/@earendil-works/pi-ai/dist/compat.js",
-    "@earendil-works/pi-tui": PIPKG + "/node_modules/@earendil-works/pi-tui/dist/index.js",
-  },
-});
-const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const mod = await jiti.import(path.resolve(SCRIPT_DIR, "file-injector.ts"));
 
 const REPO = path.resolve(process.env.HOME, "projects/test-repo");
 const ctx = { cwd: REPO, hasUI: false, isProjectTrusted: () => true, ui: { notify: () => {} } };

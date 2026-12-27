@@ -1,37 +1,3 @@
-// Standalone repro for the reported import bugs. Same jiti loader as the real suite (file-injector.test.mjs),
-// so it exercises the LIVE committed file-injector.ts. Encodes the DESIRED behavior; a FAIL = a real bug.
-// Kept separate from file-injector.test.mjs to avoid colliding with the in-flight P1.M2 edits there.
-import { execSync } from "node:child_process";
-import * as fsSync from "node:fs";
-import * as path from "node:path";
-import * as os from "node:os";
-import { fileURLToPath } from "node:url";
-
-// --- load the real extension exactly like the suite does ---
-const PIPKG = execSync("npm root -g").toString().trim() + "/@earendil-works/pi-coding-agent";
-const { createJiti } = await import(PIPKG + "/node_modules/jiti/lib/jiti.mjs");
-const jiti = createJiti(import.meta.url, {
-  alias: {
-    "@earendil-works/pi-coding-agent": PIPKG + "/dist/index.js",
-    "@earendil-works/pi-ai": PIPKG + "/node_modules/@earendil-works/pi-ai/dist/compat.js",
-    "@earendil-works/pi-tui": PIPKG + "/node_modules/@earendil-works/pi-tui/dist/index.js",
-  },
-});
-const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
-const mod = await jiti.import(path.resolve(SCRIPT_DIR, "file-injector.ts"));
-
-let passed = 0, failed = 0;
-async function test(name, fn) {
-  try { await fn(); passed++; console.log(`  ✓ ${name}`); }
-  catch (e) { failed++; console.log(`  ✗ ${name}\n      → ${e.message}`); }
-}
-const assert = (c, m) => { if (!c) throw new Error(m); };
-
-// Each file gets UNIQUE marker content so we can tell WHICH file was injected (path AND content).
-const mk = (dir, rel, body) => {
-  const p = path.join(dir, rel); fsSync.mkdirSync(path.dirname(p), { recursive: true });
-  fsSync.writeFileSync(p, body); return p;
-};
 const ctxFor = (cwd) => ({ cwd, hasUI: false, isProjectTrusted: () => true, ui: { notify: () => {} } });
 const run = async (cwd, prompt, bareAt) => {
   const out = await mod.injectFiles(prompt, [], ctxFor(cwd), bareAt);
