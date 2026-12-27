@@ -1061,6 +1061,38 @@ await runCase("A1", "A1 — #@ autocomplete: rewrites '#'→space for built-in, 
   assert(delegated !== undefined, "non-#@ apply must delegate to built-in (return defined)");
 });
 
+// ── A2: a stale menu must never garble the path ───────────────────────────────
+// pi keeps the previous list + prefix live while a new search runs, so applyCompletion can receive a
+// prefix that no longer matches the text. The fake built-in cuts prefix.length chars unchecked, as
+// pi's does, so delegating a stale #@ prefix reproduces the reported duplicated strings.
+await runCase("A2", "A2 — #@ autocomplete: stale prefix never duplicates/garbles the path", async () => {
+  const slot = captureHandler("session_start");
+  let providerFactory = null;
+  await slot.cb({}, { cwd: TMPDIR, ui: { addAutocompleteProvider: (f) => { providerFactory = f; } } });
+  const provider = providerFactory({
+    getSuggestions: async () => null,
+    applyCompletion: (lines, line, col, item, prefix) => {
+      const start = col - prefix.length;
+      const out = lines.slice();
+      out[line] = lines[line].slice(0, start) + item.value + lines[line].slice(col);
+      return { lines: out, cursorLine: line, cursorCol: start + item.value.length };
+    },
+  });
+  const check = (before, after, value, prefix, wantBefore) => {
+    const r = provider.applyCompletion([before + after], 0, before.length, { value, label: value }, prefix);
+    assert(r.lines[0] === wantBefore + after, `'${before}' + stale '${prefix}' must give '${wantBefore + after}', got '${r.lines[0]}'`);
+    assert(r.cursorLine === 0 && r.cursorCol === wantBefore.length, `cursor must be at ${wantBefore.length}, got ${r.cursorCol}`);
+  };
+  // Reported: `#@#@/tmp/` — the item still extends the live token, so complete it.
+  check("#@/tmp", "", "#@/tmp/", "#@/t", "#@/tmp/");
+  check("See #@/tmp", " please", "#@/tmp/", "#@/t", "See #@/tmp/");
+  // Reported: `#@~/.local/share/skilld#@~/.local/share/` — typed past the item, so change nothing.
+  const typed = "#@~/.local/share/skilldozer/skills/";
+  check(typed, "", "#@~/.local/share/", "#@~/.local/s", typed);
+  // Cursor no longer in a #@ token → change nothing.
+  check("#@/tmp hello", "", "#@/tmp/", "#@/t", "#@/tmp hello");
+});
+
 // ── PAGED DELIVERY (PRD §5.5) — budget-aware inline-vs-paged ────────────────────────────
 
 await runCase("PD1", "§5.5 paged: huge.log under tight budget → head + directive, paged=1, NO LINE GAP (Finding 1)", async () => {

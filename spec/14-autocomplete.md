@@ -27,7 +27,10 @@ rewrite that one `#` into a space (so the built-in sees a clean `@<partial>` at 
 delegate to `current.getSuggestions(...)`, then remap the result back to `#@`: `prefix "@<partial>"`
 → `"#@<partial>"` and each item value `@<path>` → `#@<path>`. Item values that do not start with `@` (or `#@`) — for example a stray slash-command suggestion mixed into an `@` query — are passed through untouched, as are non-string values. `applyCompletion` is implemented
 inline for `#@` prefixes (deterministic replace, cursor placed after the inserted value) and
-delegates otherwise; `shouldTriggerFileCompletion` delegates to the built-in unchanged. This reuses
+delegates otherwise. Pi keeps the previous menu usable while a new search runs, so the `#@` prefix may
+be **stale** (no longer the text before the cursor). A stale `#@` prefix is never delegated, because the
+built-in cuts `prefix.length` characters unchecked and garbles the path (`#@/tmp` → `#@#@/tmp/`):
+the live `#@` token is completed if the item's value starts with it, otherwise nothing changes; `shouldTriggerFileCompletion` delegates to the built-in unchanged. This reuses
 Pi's entire file engine — gitignore-aware `fd` listing, sorting, fuzzy matching — with **zero**
 reimplementation; only a one-character line rewrite and a prefix/value remap are added.
 

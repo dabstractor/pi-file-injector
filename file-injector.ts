@@ -1989,6 +1989,18 @@ export default function (pi: ExtensionAPI) {
             newLines[cursorLine] = before.slice(0, start) + value + line.slice(cursorCol);
             return { lines: newLines, cursorLine, cursorCol: start + value.length };
           }
+          // STALE MENU: pi keeps the old list open (with its old prefix) while a new search runs, so
+          // Tab can arrive after the text has moved on. Never delegate here: the built-in blindly cuts
+          // prefix.length chars, garbling the path (`#@/tmp` → `#@#@/tmp/`). Complete the live token if
+          // the item still extends it; otherwise leave the text and cursor alone.
+          const live = before.match(/#@[^@\s]*$/)?.[0];
+          if (live && typeof item?.value === "string" && item.value.startsWith(live)) {
+            const start = cursorCol - live.length;
+            const newLines = lines.slice();
+            newLines[cursorLine] = before.slice(0, start) + item.value + line.slice(cursorCol);
+            return { lines: newLines, cursorLine, cursorCol: start + item.value.length };
+          }
+          return { lines, cursorLine, cursorCol };
         }
         return current.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
       },
