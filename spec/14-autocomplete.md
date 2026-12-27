@@ -25,12 +25,16 @@ gate alone is insufficient. Reverted.
 **Shipped: Option 1 — line-rewrite reuse.** In `getSuggestions`, detect `#@<partial>` at the cursor,
 rewrite that one `#` into a space (so the built-in sees a clean `@<partial>` at a valid boundary),
 delegate to `current.getSuggestions(...)`, then remap the result back to `#@`: `prefix "@<partial>"`
-→ `"#@<partial>"` and each item value `@<path>` → `#@<path>`. Item values that do not start with `@` (or `#@`) — for example a stray slash-command suggestion mixed into an `@` query — are passed through untouched, as are non-string values. `applyCompletion` is implemented
-inline for `#@` prefixes (deterministic replace, cursor placed after the inserted value) and
-delegates otherwise. Pi keeps the previous menu usable while a new search runs, so the `#@` prefix may
-be **stale** (no longer the text before the cursor). A stale `#@` prefix is never delegated, because the
-built-in cuts `prefix.length` characters unchecked and garbles the path (`#@/tmp` → `#@#@/tmp/`):
-the live `#@` token is completed if the item's value starts with it, otherwise nothing changes; `shouldTriggerFileCompletion` delegates to the built-in unchanged. This reuses
+→ `"#@<partial>"` and each item value `@<path>` → `#@<path>`. Other values, including slash commands,
+already-prefixed `#@` values and non-strings, are passed through untouched.
+
+Pi keeps the previous menu usable while a new search runs. If the menu's `#@` or `@` prefix no longer
+matches the text before the cursor, cutting `prefix.length` characters can duplicate part of the path.
+`applyCompletion` uses the live token instead, but only if the selected value starts with that token;
+otherwise it preserves the text and cursor. Fresh menus still support fuzzy matches. The extension
+inserts `#@` values directly, placing the cursor after the value. Plain `@` insertions delegate to Pi
+with the corrected prefix so Pi still handles quotes, trailing spaces and directory continuation.
+Other prefixes and `shouldTriggerFileCompletion` delegate unchanged. This reuses
 Pi's entire file engine — gitignore-aware `fd` listing, sorting, fuzzy matching — with **zero**
 reimplementation; only a one-character line rewrite and a prefix/value remap are added.
 
@@ -46,7 +50,7 @@ suffix marker that collides with prose. `#@` (prefix) with a completion provider
 
 ### 14.4 Scope note (markdown imports are injection-only)
 
-The autocomplete provider (§14.2) only helps the user type a **top-level** `#@path` in the prompt.
+The autocomplete provider (§14.2) operates only in the prompt editor, on **top-level** paths.
 Import directives **inside** an injected markdown file are never typed in the editor, so they get no
 autocomplete — and they need none (the markdown author writes them by hand in the file, where normal
 file-path completion in their editor applies). The import path is resolved relative to the markdown

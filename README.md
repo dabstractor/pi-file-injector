@@ -216,9 +216,11 @@ URL injection is on by default. Set `enableUrls` to `false` to disable **all** n
 - **URLs never page.** Unlike `#@file` (which pages oversize files through the `read` tool), an over-budget URL is left verbatim — the `read` tool can't fetch a URL.
 - **URLs need a dotted, alphabetic hostname.** A `#<url>` token must be an `http(s)://` or `ftp://` URL **or** a bare host whose final label is 2+ letters (e.g. `example.com`, `api.example.co.uk`). This rejects `#3.14`, `#v1.2`, `#fff` and other token-like text. In a coding agent a bare `#word.ext` is almost always a file reference rather than a website, so a scheme-less token with no path whose final label is a common code/file extension — `#main.go`, `#notes.md`, `#config.json`, `#node.js`, … — is treated as a file reference and left as written (no fetch, nothing injected). A slash makes it a real domain plus a path, so `#example.com/img.png` is still fetched; and an explicit scheme bypasses the check entirely, so to fetch a domain whose TLD collides with a code extension, write `#https://foo.sh` rather than `#foo.sh`. As a side effect, **raw IP addresses and `localhost` are not detected as URLs** — `#127.0.0.1:8080`, `#localhost:3000/api`, and even `#http://127.0.0.1` are left verbatim with no fetch and no error. To inject a local dev server, give it a resolvable hostname (an `/etc/hosts` alias, a `*.local` name, or a real domain) rather than an IP or `localhost`. `ftp://` is recognized but never injects: Node's `fetch` cannot retrieve ftp, so the fetch is genuinely attempted, fails, and the token is left as written (the loading indicator may flash briefly).
 
-## `#@` versus `@
+## `#@` versus `@`
 
 - `#@file` injects the whole file, always, everywhere.
-- `@file` is Pi's built-in autocomplete and command-line argument handling. This extension does not change it.
+- `@file` uses Pi's built-in autocomplete and command-line argument handling. It does not trigger prompt injection.
+
+If you press Tab while suggestions are still updating, the extension checks both `#@` and `@` paths against the text at the cursor. If the old suggestion no longer fits, your text stays unchanged. Press Tab again for fresh suggestions.
 
 Use `#@` when you want all of a file. Use `@` or the `read` tool when you want to browse or search without loading the whole file.

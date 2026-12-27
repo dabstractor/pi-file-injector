@@ -1939,7 +1939,7 @@ export default function (pi: ExtensionAPI) {
   // (giving the built-in a clean `@<partial>` at a valid boundary), delegate getSuggestions to the
   // built-in, then remap the result back to `#@` (prefix `@<partial>` → `#@<partial>`; each item
   // value `@<path>` → `#@<path>`). applyCompletion is handled here for our `#@` prefix so insertion
-  // is deterministic; everything else delegates. TUI/RPC only (headless print/json is a no-op);
+  // is deterministic; plain `@` delegates after a stale-menu check. TUI/RPC only (headless print/json is a no-op);
   // `pi -p "...#@file..."` is unaffected.
   pi.on("session_start", (_event, ctx) => {
     if (!ctx.ui || typeof ctx.ui.addAutocompleteProvider !== "function") return; // headless print/json guard
@@ -1977,32 +1977,33 @@ export default function (pi: ExtensionAPI) {
         return { prefix: `#@${partial}`, items };
       },
       applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
-        // Deterministic insert for our #@ items: replace `prefix` (which ends at the cursor) with
-        // `item.value`, place the cursor just past it. Delegate anything else to the built-in.
-        if (typeof prefix === "string" && prefix.startsWith("#@")) {
-          const line = lines[cursorLine] ?? "";
-          const before = line.slice(0, cursorCol);
-          if (before.endsWith(prefix)) {
-            const start = cursorCol - prefix.length;
-            const value = typeof item?.value === "string" ? item.value : "";
-            const newLines = lines.slice();
-            newLines[cursorLine] = before.slice(0, start) + value + line.slice(cursorCol);
-            return { lines: newLines, cursorLine, cursorCol: start + value.length };
-          }
-          // STALE MENU: pi keeps the old list open (with its old prefix) while a new search runs, so
-          // Tab can arrive after the text has moved on. Never delegate here: the built-in blindly cuts
-          // prefix.length chars, garbling the path (`#@/tmp` → `#@#@/tmp/`). Complete the live token if
-          // the item still extends it; otherwise leave the text and cursor alone.
-          const live = before.match(/#@[^@\s]*$/)?.[0];
-          if (live && typeof item?.value === "string" && item.value.startsWith(live)) {
-            const start = cursorCol - live.length;
-            const newLines = lines.slice();
-            newLines[cursorLine] = before.slice(0, start) + item.value + line.slice(cursorCol);
-            return { lines: newLines, cursorLine, cursorCol: start + item.value.length };
-          }
-          return { lines, cursorLine, cursorCol };
+        const inject = prefix.startsWith("#@");
+        if (!inject && !prefix.startsWith("@")) {
+          return current.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
         }
-        return current.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
+
+        const line = lines[cursorLine] ?? "";
+        const before = line.slice(0, cursorCol);
+        // Pi keeps the last menu open during a new search. Cutting its old prefix.length
+        // from the updated line can duplicate a path. Only rebase a stale suggestion if
+        // it still extends the live token; fresh suggestions may be fuzzy matches.
+        if (!before.endsWith(prefix)) {
+          const live = inject
+            ? before.match(/#@[^@\s]*$/)?.[0]
+            : before.match(/(?:^|[\s"'=([{<`])(@"[^"]*|@[^\s"]*)$/)?.[1];
+          if (!live || typeof item?.value !== "string" || !item.value.startsWith(live)) {
+            return { lines, cursorLine, cursorCol };
+          }
+          prefix = live;
+        }
+
+        // Pi owns plain @ quoting, directory continuation, and trailing spaces.
+        if (!inject) return current.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
+        const start = cursorCol - prefix.length;
+        const value = typeof item?.value === "string" ? item.value : "";
+        const newLines = lines.slice();
+        newLines[cursorLine] = before.slice(0, start) + value + line.slice(cursorCol);
+        return { lines: newLines, cursorLine, cursorCol: start + value.length };
       },
       shouldTriggerFileCompletion(lines, cursorLine, cursorCol) {
         return current.shouldTriggerFileCompletion?.(lines, cursorLine, cursorCol) ?? true; // built-in decides
