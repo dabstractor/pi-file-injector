@@ -1,3 +1,87 @@
+// file-injector.test.mjs — Model-free acceptance harness for the `#@file` injection extension.
+//
+// WHAT THIS IS
+//   A standalone, zero-dependency Node ESM script (the project's "standalone .mjs gate" convention —
+//   no test framework is configured in this repo). It imports the REAL committed `./file-injector.ts`
+//   through Pi's own loader mechanism (jiti + the same `alias` map Pi's extension loader uses), spins
+//   up tiny temp fixtures, runs ~25 named assertions covering all 14 PRD §11 acceptance cases + the
+//   §10 edge cases + the 3 handler guards + the headless/notify path, prints a 14-row pass/fail
+//   matrix, and exits 0 iff every model-free assertion is green.
+//
+// WHY IT EXISTS
+//   PRD §11 is literally a "Manual test matrix" that today requires a human driving the TUI / a real
+//   model for every case. 12 of the 14 cases are deterministic structural properties (block format,
+//   token-presence, regex no-match, guard returns, image merge) that an automated gate can assert
+//   instantly and re-runably. The 2 genuinely-live cases (#12 `-p`, #13 end-to-end parity) are
+//   printed as exact `pi ...` commands to run manually and do NOT affect the exit code (keeps the
+//   gate hermetic: no model API key, no Pi process, no network).
+//
+// RUN
+//   node ./file-injector.test.mjs      # from the repo root; exits 0 on success, 1 on any failure.
+
+import { execSync } from "node:child_process";
+import { stripVTControlCharacters } from "node:util";
+import { fileURLToPath } from "node:url";
+import * as path from "node:path";
+import * as os from "node:os";
+import * as fsSync from "node:fs";
+import { promises as fs } from "node:fs";
+
+// ──────────────────────────────────────────────────────────────────────────────
+// 1. Resolve the GLOBAL pi package root (it is NOT resolvable from the project cwd).
+//    Verified: `npm root -g` → the dir containing `@earendil-works/pi-coding-agent`.
+// ──────────────────────────────────────────────────────────────────────────────
+import { PIPKG } from "./scripts/pi-package.mjs";
+
+// ──────────────────────────────────────────────────────────────────────────────
+// 2. Load jiti (nested inside pi) by ABSOLUTE dynamic import, then give it the alias map
+//    Pi's own extension loader uses. Bare `import { createJiti } from "jiti"` FAILS here — jiti is
+//    nested and not resolvable from arbitrary dirs. This is THE load-bearing mechanism (verified).
+// ──────────────────────────────────────────────────────────────────────────────
+const jitiLib = PIPKG + "/node_modules/jiti/lib/jiti.mjs";
+const { createJiti } = await import(jitiLib);
+const jiti = createJiti(import.meta.url, {
+  alias: {
+    "@earendil-works/pi-coding-agent": PIPKG + "/dist/index.js",
+    "@earendil-works/pi-ai": PIPKG + "/node_modules/@earendil-works/pi-ai/dist/compat.js",
+    "@earendil-works/pi-tui": PIPKG + "/node_modules/@earendil-works/pi-tui/dist/index.js",
+  },
+});
+
+// ──────────────────────────────────────────────────────────────────────────────
+// 3. Import the REAL committed extension (resolve relative to THIS script → cwd-independent).
+// ──────────────────────────────────────────────────────────────────────────────
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const TS_PATH = path.resolve(SCRIPT_DIR, "file-injector.ts");
+const { initTheme } = await jiti.import(PIPKG + "/dist/index.js");
+initTheme(undefined, false);
+const mod = await jiti.import(TS_PATH);
+
+// ──────────────────────────────────────────────────────────────────────────────
+// 4. Tiny assertion harness (the project has no test runner; bare helper matches the zero-deps ethos).
+// ──────────────────────────────────────────────────────────────────────────────
+let passed = 0;
+let failed = 0;
+const matrixRows = []; // {n, name, status, detail} — status: PASS | FAIL | INTEGRATION
+
+function assert(cond, msg) {
+  if (!cond) throw new Error(msg);
+}
+
+/**
+ * Run one model-free assertion block. The block throws on failure (caught here).
+ * Prints ✓/✗ + the case number + name, and records a matrix row.
+ * `n` is the PRD §11 case number (1–14); `name` is the short label.
+ */
+async function runCase(n, name, fn) {
+  try {
+    await fn();
+    passed++;
+    matrixRows.push({ n, name, status: "PASS" });
+    console.log(`  ✓ case ${n}: ${name}`);
+  } catch (e) {
+    failed++;
+    matrixRows.push({ n, name, status: "FAIL", detail: e.message });
     console.log(`  ✗ case ${n}: ${name}\n      → ${e.message}`);
   }
 }

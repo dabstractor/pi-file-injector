@@ -1,3 +1,67 @@
+// url-injection.test.mjs — Hermetic, zero-network acceptance harness for the `#<url>` web-content
+// injection feature (PRD §2–§7; P1.M2.T1.S1).
+//
+// WHAT THIS IS
+//   A standalone, zero-dependency Node ESM script (the project's "standalone .mjs gate" convention —
+//   no test framework is configured in this repo). It imports the REAL committed `./file-injector.ts`
+//   through the SAME jiti+alias harness as `file-injector.test.mjs`, stubs `globalThis.fetch` PER TEST
+//   with a Response-shaped object, and asserts on the `injectFiles(prompt, [], FIX, false, true)`
+//   return shape. Every assertion runs OFFLINE — no HTTP ever leaves the process — and a per-case
+//   `calls` tracker proves the no-network invariant (spec §4 zero-egress proof at the detection layer).
+//
+// WHY IT EXISTS
+//   P1.M1.T2.S1 (pipeline) + T2.S3 (scan loop) shipped typechecked, spec-faithful code but proved NO
+//   behavior. This suite proves the `#<url>` DETECTION regex, the Content-Type DISPATCH (image /
+//   text-html / raw-text), and the §2.3 COLLISION rules actually fire — catching any regression in
+//   detection/dispatch/collision without a network or a live model. It is the URL twin of
+//   `file-injector.test.mjs` (same harness, different domain).
+//
+// RUN
+//   node ./url-injection.test.mjs      # from the repo root; exits 0 on success, 1 on any failure.
+
+import { execSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import * as path from "node:path";
+import * as os from "node:os";
+import * as fsSync from "node:fs";
+import { promises as fs } from "node:fs";
+
+// ──────────────────────────────────────────────────────────────────────────────
+// 1. Resolve the GLOBAL pi package root (it is NOT resolvable from the project cwd).
+//    Verified: `npm root -g` → the dir containing `@earendil-works/pi-coding-agent`.
+//    (IDENTICAL to file-injector.test.mjs L1–200.)
+// ──────────────────────────────────────────────────────────────────────────────
+import { PIPKG } from "./scripts/pi-package.mjs";
+
+// ──────────────────────────────────────────────────────────────────────────────
+// 2. Load jiti (nested inside pi) by ABSOLUTE dynamic import, then give it the alias map
+//    Pi's own extension loader uses. Bare `import { createJiti } from "jiti"` FAILS here — jiti is
+//    nested and not resolvable from arbitrary dirs. This is THE load-bearing mechanism (verified).
+//    defuddle/linkedom are NOT aliased → they resolve from repo-root node_modules (installed by S1).
+//    (IDENTICAL to file-injector.test.mjs.)
+// ──────────────────────────────────────────────────────────────────────────────
+const jitiLib = PIPKG + "/node_modules/jiti/lib/jiti.mjs";
+const { createJiti } = await import(jitiLib);
+const jiti = createJiti(import.meta.url, {
+  alias: {
+    "@earendil-works/pi-coding-agent": PIPKG + "/dist/index.js",
+    "@earendil-works/pi-ai": PIPKG + "/node_modules/@earendil-works/pi-ai/dist/compat.js",
+    "@earendil-works/pi-tui": PIPKG + "/node_modules/@earendil-works/pi-tui/dist/index.js",
+  },
+});
+
+// ──────────────────────────────────────────────────────────────────────────────
+// 3. Import the REAL committed extension (resolve relative to THIS script → cwd-independent).
+//    file-injector.ts is READ-ONLY for this item — we never edit it; injectUrl and the URL_*
+//    regexes are PRIVATE and exercised ONLY via injectFiles(prompt, [], FIX, false, enableUrls).
+// ──────────────────────────────────────────────────────────────────────────────
+const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url));
+const TS_PATH = path.resolve(SCRIPT_DIR, "file-injector.ts");
+const mod = await jiti.import(TS_PATH);
+
+// ──────────────────────────────────────────────────────────────────────────────
+// 4. Tiny assertion harness (the project has no test runner; bare helper matches the zero-deps ethos).
+//    (IDENTICAL to file-injector.test.mjs.)
 // ──────────────────────────────────────────────────────────────────────────────
 let passed = 0;
 let failed = 0;
