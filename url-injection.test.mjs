@@ -945,7 +945,7 @@ await runCase("FAIL-9", "guard: unhandled content-type (application/pdf) → ver
 });
 
 // ── onUrlFetch progress callback (§X — URL download feedback) ──────────────────────────────────────
-// injectFiles' 6th param is a UI progress hook the input handler wires to a footer spinner. It MUST fire
+// injectFiles' 6th param is a UI progress hook the input handler wires to the loading widget. It MUST fire
 // once per REAL fetch — AFTER gating + dedup, immediately BEFORE network egress — and NOT for gated
 // (code-ext) or deduped tokens. These cases pin that contract at the data level (no UI / no timers).
 
@@ -988,6 +988,87 @@ await runCase("CB-3", "onUrlFetch: code-ext token (#main.go) → NEVER fires (ga
     assert(r.injected === 0, `expected injected===0 (gated), got ${r.injected}`);
     assert(cb.length === 0, `callback must NOT fire for a gated token; cb=${JSON.stringify(cb)}`);
     assert(fetches.length === 0, `fetch must NOT run for a gated token; fetches=${JSON.stringify(fetches)}`);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+// ── Loading indicator (§3.6), driven through the real input handler ────────────────────────────────
+function indicatorHarness(mode = "tui") {
+  const handlers = {};
+  mod.default({ on: (ev, cb) => { (handlers[ev] ??= []).push(cb); }, registerMessageRenderer() {} });
+  const h = { widget: undefined, shown: 0, renders: 0, key: null, notes: [] };
+  const theme = { fg: (_c, t) => t };
+  const ui = {
+    notify: (m) => h.notes.push(m),
+    setWidget: (_k, content) => {
+      h.widget?.dispose?.();
+      h.widget = content?.({ requestRender: () => { h.renders++; } }, theme);
+      if (content) h.shown++;
+    },
+    onTerminalInput: (cb) => { h.key = cb; return () => { h.key = null; }; },
+  };
+  h.submit = (text) => handlers.input[0]({ text, source: "interactive", images: [] }, { cwd: TMPDIR, hasUI: mode !== "print", mode, ui });
+  return h;
+}
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+// Never responds; rejects on abort, like the real fetch.
+const hangingFetch = (_url, { signal }) =>
+  new Promise((_res, rej) => signal.addEventListener("abort", () => rej(new Error("aborted"))));
+
+await runCase("IND-1", "indicator: animates during the fetch, gone afterwards", async () => {
+  const h = indicatorHarness();
+  let release;
+  try {
+    globalThis.fetch = () => new Promise((r) => { release = () => r(makeRes({ ct: "text/html", body: RICH_HTML })); });
+    const done = h.submit("#example.com");
+    await sleep(200);
+    const line = h.widget.render(80)[0];
+    assert(line.includes("Fetching example.com") && line.includes("esc to skip"), `bad line: ${line}`);
+    assert(h.widget.render(12).length === 1, "must stay one line when narrow");
+    assert(h.renders >= 1, "must request redraws while fetching");
+    assert(h.key("x") === undefined, "typing must pass through");
+    release();
+    assert((await done).action === "transform", "URL must be injected");
+    assert(h.widget === undefined && h.key === null, "widget and key listener must be removed");
+    const n = h.renders;
+    await sleep(200);
+    assert(h.renders === n, "timer must be stopped");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+await runCase("IND-2", "indicator: one Esc skips only the current URL", async () => {
+  const h = indicatorHarness();
+  try {
+    globalThis.fetch = hangingFetch;
+    const done = h.submit("#slow.example.com #other.example.com");
+    await sleep(20);
+    assert(h.key("\x1b")?.consume === true, "Esc must be consumed");
+    await sleep(20);
+    assert(h.widget.render(80)[0].includes("other.example.com"), "must move on to the next URL");
+    h.key("\x1b[27;1:2u"); // repeat
+    h.key("\x1b[27;1:3u"); // release
+    await sleep(20);
+    assert(h.widget, "repeat/release must not skip the next URL");
+    h.key("\x1b");
+    assert((await done).action === "continue", "all skipped → prompt passes through unchanged");
+    assert(h.notes.length === 2 && h.notes[0].includes("slow.example.com"), `notes: ${JSON.stringify(h.notes)}`);
+    assert(h.widget === undefined, "widget must be removed");
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+await runCase("IND-3", "indicator: absent for non-fetched tokens and outside the TUI", async () => {
+  try {
+    globalThis.fetch = async () => makeRes({ ct: "text/html", body: RICH_HTML });
+    const a = indicatorHarness();
+    await a.submit("refactor #main.go");
+    const b = indicatorHarness("rpc");
+    await b.submit("#example.com");
+    assert(a.shown === 0 && b.shown === 0, `shown: gated=${a.shown} rpc=${b.shown}`);
   } finally {
     globalThis.fetch = origFetch;
   }

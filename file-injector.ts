@@ -1,7 +1,7 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import type { ImageContent } from "@earendil-works/pi-ai";
 import { resizeImage, formatDimensionNote, highlightCode, getLanguageFromPath, CONFIG_DIR_NAME, getAgentDir, type ResizedImage } from "@earendil-works/pi-coding-agent";
-import { Box, Text, type Component } from "@earendil-works/pi-tui";
+import { Box, Text, isKeyRelease, isKeyRepeat, matchesKey, truncateToWidth, type Component } from "@earendil-works/pi-tui";
 import { promises as fs } from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
@@ -937,8 +937,9 @@ async function readBytesCapped(res: Response, cap: number): Promise<Buffer | nul
  * @returns true iff a block (and/or image) was emitted (count bumped exactly once); false → verbatim.
  *          PRIVATE — consumed by the URL loop in injectFiles (T2.S3); exercised via injectFiles in tests.
  */
-async function injectUrl(url: string, state: State, ctx: Ctx): Promise<boolean> {
+async function injectUrl(url: string, state: State, ctx: Ctx, skip?: AbortSignal): Promise<boolean> {
   const ctrl = new AbortController();
+  skip?.addEventListener("abort", () => ctrl.abort(), { once: true }); // §3.6 user pressed Esc → same verbatim path as a timeout
   const to = setTimeout(() => ctrl.abort(), URL_TIMEOUT_MS); // §3.3 guard 1
   try {
     const res = await fetch(url, {
@@ -971,6 +972,7 @@ async function injectUrl(url: string, state: State, ctx: Ctx): Promise<boolean> 
       }
       const mime = ct.split(";")[0].trim(); // strip params ("image/png; charset=…")
       const resized = await resizeImage(new Uint8Array(buf), mime); // async Worker; null on failure (mirror L968)
+      if (skip?.aborted) return false; // §3.6 skipped during the resize
       const cost = estimateImageTokens(resized); // §5.6.2 tile estimate
       if (state.remaining !== null && cost > state.remaining) return false; // §3.3 guard 3 — over-budget → verbatim
       state.images.push({
@@ -1026,6 +1028,7 @@ async function injectUrl(url: string, state: State, ctx: Ctx): Promise<boolean> 
       return false; // §3.5 unhandled content-type → verbatim
     }
 
+    if (skip?.aborted) return false; // §3.6 skipped after the body arrived (during extraction)
     const cost = Math.ceil(body.length / 4); // §3.3 token estimate (≈4 chars/token)
     if (state.remaining !== null && cost > state.remaining)
       return false; // §3.3 guard 3 — over-budget → verbatim (NO paging)
@@ -1635,7 +1638,7 @@ export async function injectFiles(
   ctx: Ctx,
   bareAt = false, // §4.6 — markdown bare-@ enabled? (derived from cfg in the input handler; default false for direct unit tests)
   enableUrls = true, // [P1.M1.T2.S3] §4 — URL #<url> injection enabled? Default true so direct unit tests get the branch; the input handler passes the real `cfg.enableUrls !== false` (default-enabled; see architecture Refinement #2).
-  onUrlFetch?: (url: string) => void, // §X (URL download feedback) — UI progress hook: invoked once per real fetch, AFTER gating+dedup, immediately before network egress. Pure data callback (no return value consumed); undefined in tests/direct calls → no-op. The input handler wires it to a footer spinner.
+  onUrlFetch?: (url: string, skip: () => void) => void, // §3.6 (URL download feedback) — calling `skip` abandons that one fetch (token left verbatim). UI progress hook: invoked once per real fetch, AFTER gating+dedup, immediately before network egress. Pure data callback (no return value consumed); undefined in tests/direct calls → no-op. The input handler wires it to the loading widget.
 ): Promise<{ text: string; images: ImageContent[]; injected: number; paged: number; blocks: string[]; details: FileDetail[] }> {
   // §5.5 BUDGET — remaining context, computed ONCE (best-effort; never throws out of injectFiles).
   // The input event fires BEFORE the turn, so getContextUsage() may be undefined or its tokens
@@ -1729,8 +1732,9 @@ export async function injectFiles(
         const abs = URL_SCHEME_RE.test(tok) ? tok : "https://" + tok; // ftp://x stays ftp://x [BUG-005]
         if (!state.injectedSet.has(abs)) {
           state.injectedSet.add(abs);
-          onUrlFetch?.(abs); // §X (URL download feedback) — fire AFTER gating+dedup, immediately before network egress, so the footer spinner only shows for a REAL fetch (not a gated/deduped/code-ext token)
-          await injectUrl(abs, state, ctx);
+          const skip = new AbortController();
+          onUrlFetch?.(abs, () => skip.abort()); // §3.6 — fire AFTER gating+dedup, immediately before network egress, so the indicator only shows for a REAL fetch
+          await injectUrl(abs, state, ctx, skip.signal);
         }
       }
     }
@@ -1783,49 +1787,66 @@ export async function injectFiles(
  *  readConfig; read by the input handler to derive bareAt. */
 let cfg: FileInjectorConfig = {};
 
-/** §X (URL download feedback) — the ctx.ui subset makeUrlFetchStatus needs. Structural (no full
- *  ExtensionUIContext import): the input handler passes its real ctx.ui, which satisfies this. */
-type StatusUi = { setStatus(key: string, text: string | undefined): void };
+/** §3.6 — the ctx.ui subset makeUrlFetchIndicator needs (the real ctx.ui satisfies it). */
+type IndicatorUi = Pick<ExtensionUIContext, "setWidget" | "onTerminalInput" | "notify">;
 
-/** §X (URL download feedback) — the footer status-row key. Pi renders ALL extension statuses
- *  (ctx.ui.setStatus) on ONE shared footer line, sorted alphabetically by key (footer.js:
- *  `a.localeCompare(b)`), then TRUNCATED to terminal width. A plain `"file-injector"` key sorts
- *  among other extensions' statuses — so when others sort earlier, the download spinner lands at the
- *  right end and is the first to be truncated (the "cut off / near the end" symptom). The leading
- *  `!` sorts before EVERY letter key under localeCompare (verified), giving the spinner POLE
- *  POSITION (leftmost) — so it survives truncation and the other statuses get pushed right/cut
- *  instead. Defensible (not anti-social queue-jumping): this status is in the row ONLY while a
- *  download is actively in flight (stop() removes it), so it claims the front exclusively when it is
- *  the operation the user is waiting on. The key is invisible — only the `text` renders. */
-const URL_FETCH_STATUS_KEY = "!file-injector";
+const URL_FETCH_WIDGET_KEY = "file-injector-url-fetch";
 
-/** §X (URL download feedback) — footer "loading indicator" controller for URL fetches. Problem: the
- *  fetch runs synchronously INSIDE the input handler (before the agent streams), so there is zero user
- *  feedback until the whole download finishes — and pi's `setWorkingMessage`/`setWorkingIndicator` are
- *  streaming-phase only (they render iff `session.isStreaming`, which is false during `input`), so they
- *  cannot signal the download. `setStatus` is the documented in-handler surface: setExtensionStatus →
- *  ui.requestRender() repaints the footer immediately, and because injectFiles `await`s each fetch, an
- *  interval here animates the braille glyph in parallel. onFetch(url) updates the label per-URL (host
- *  only, for footer brevity) and is invoked from injectFiles' URL loop right before network egress;
- *  stop() tears the interval down and clears the row (idempotent; safe to call with no fetch started).
- *  No-op outside interactive TUI mode: the input handler only constructs this when ctx.hasUI is true. */
-function makeUrlFetchStatus(ui: StatusUi): { onFetch: (url: string) => void; stop: () => void } {
+/** §3.6 — animated "loading" line above the editor while URLs download. The fetch is awaited inside the
+ *  input handler, before the agent streams, so Pi's own working indicator isn't showing yet. A widget is
+ *  used rather than setStatus because statuses live in the footer: a custom footer (ctx.ui.setFooter) may
+ *  not render them at all. Esc skips the URL being fetched; its token is left as written and the prompt
+ *  carries on. Nothing is created until the first onFetch; stop() is idempotent. */
+function makeUrlFetchIndicator(ui: IndicatorUi): { onFetch: (url: string, skip: () => void) => void; stop: () => void } {
   const frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-  let label = "";
-  let i = 0;
-  let timer: ReturnType<typeof setInterval> | null = null;
-  const paint = () => ui.setStatus(URL_FETCH_STATUS_KEY, `${frames[i]} ${label}`);
+  let host = "";
+  let startedAt = 0;
+  let skipCurrent: (() => void) | null = null;
+  let teardown: (() => void) | null = null;
+
+  const show = () => {
+    let timer: ReturnType<typeof setInterval> | undefined;
+    ui.setWidget(URL_FETCH_WIDGET_KEY, (tui, theme) => {
+      timer = setInterval(() => tui.requestRender(), 80);
+      return {
+        render(width: number) {
+          const elapsed = Date.now() - startedAt;
+          const glyph = frames[Math.floor(Date.now() / 80) % frames.length];
+          const secs = elapsed >= 1000 ? ` ${Math.floor(elapsed / 1000)}s` : "";
+          const line = ` ${theme.fg("accent", glyph)} Fetching ${theme.fg("accent", host)}…${theme.fg("dim", `${secs} · esc to skip`)}`;
+          return [truncateToWidth(line, width)];
+        },
+        invalidate() {},
+        dispose() { clearInterval(timer); },
+      };
+    });
+    const unsubscribe = ui.onTerminalInput((data) => {
+      if (!matchesKey(data, "escape")) return undefined;
+      // One press skips one URL: a held key's repeats, and its release, must not skip the next one too.
+      if (skipCurrent && !isKeyRelease(data) && !isKeyRepeat(data)) {
+        skipCurrent();
+        skipCurrent = null;
+        ui.notify(`${host}: skipped; left as reference`, "info");
+      }
+      return { consume: true };
+    });
+    teardown = () => {
+      clearInterval(timer);
+      unsubscribe();
+      ui.setWidget(URL_FETCH_WIDGET_KEY, undefined);
+    };
+  };
+
   return {
-    onFetch(url: string) {
-      let host = url;
-      try { host = new URL(url).host || url; } catch { /* malformed — keep the raw token */ }
-      label = `Fetching ${host}…`;
-      if (timer === null) timer = setInterval(() => { i = (i + 1) % frames.length; paint(); }, 80);
-      paint();
+    onFetch(url, skip) {
+      try { host = new URL(url).host || url; } catch { host = url; }
+      startedAt = Date.now();
+      skipCurrent = skip;
+      if (!teardown) show();
     },
     stop() {
-      if (timer !== null) { clearInterval(timer); timer = null; }
-      ui.setStatus(URL_FETCH_STATUS_KEY, undefined); // clear the row (one-shot per prompt)
+      teardown?.();
+      teardown = null;
     },
   };
 }
@@ -1858,20 +1879,15 @@ export default function (pi: ExtensionAPI) {
     if (event.streamingBehavior === "steer") return { action: "continue" }; // skip mid-stream steering for latency (§12.2)
     if (!event.text?.includes("#")) return { action: "continue" }; // [P1.M1.T2.S3] cheap pre-check: both triggers (#@file, #<url>) contain '#' (§12.4)
 
-    // §X (URL download feedback) — footer loading indicator while URLs fetch. The fetch is synchronous
-    // inside this handler, so without this there is zero feedback until every download finishes.
-    // TUI-only + feature-detected: real Pi interactive mode provides ctx.ui.setStatus (the footer row);
-    // headless print/json/RPC (ctx.hasUI false) and any minimal ctx lacking setStatus skip it (then the
-    // onUrlFetch passthrough is undefined, so injectFiles never calls back — no timers spin up in tests).
-    // try/finally guarantees the spinner is torn down + the footer row cleared on EVERY exit path
-    // (injectFiles never throws — each injectUrl is internally isolated — but the finally is
-    // belt-and-suspenders against a future throw). Mirrors the addAutocompleteProvider feature-gate style.
-    const status = ctx.hasUI && ctx.ui && typeof ctx.ui.setStatus === "function" ? makeUrlFetchStatus(ctx.ui) : null;
+    // §3.6 — loading indicator while URLs fetch. TUI only: component widgets and raw key input don't exist
+    // in RPC/print/json, where onUrlFetch stays undefined and no timer is created. The finally clears the
+    // indicator on every exit path.
+    const indicator = ctx.mode === "tui" ? makeUrlFetchIndicator(ctx.ui) : null;
     let result;
     try {
-      result = await injectFiles(event.text, event.images ?? [], ctx, cfg.markdownBareAtImports === true, cfg.enableUrls !== false, status ? status.onFetch : undefined); // §5.5 — paged count drives the mode-aware notify below; §4.6 — bareAt derived from cached cfg; §6.2 — blocks/details stashed for before_agent_start; [P1.M1.T2.S3] §4 — enableUrls default-enabled (Refinement #2: !== false, NOT === true); false gates ALL network egress; §X — onUrlFetch drives the footer spinner above
+      result = await injectFiles(event.text, event.images ?? [], ctx, cfg.markdownBareAtImports === true, cfg.enableUrls !== false, indicator?.onFetch); // §5.5 — paged count drives the mode-aware notify below; §4.6 — bareAt derived from cached cfg; §6.2 — blocks/details stashed for before_agent_start; [P1.M1.T2.S3] §4 — enableUrls default-enabled (Refinement #2: !== false, NOT === true); false gates ALL network egress; §X — onUrlFetch drives the footer spinner above
     } finally {
-      status?.stop();
+      indicator?.stop();
     }
     const { text, images, injected, paged, blocks, details } = result;
     if (!injected) return { action: "continue" }; // nothing injected → preserve prompt byte-for-byte (§10 row 1); injected counts whole+paged, so 0 = nothing delivered (no stash set → before_agent_start returns undefined)

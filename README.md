@@ -61,6 +61,8 @@ Diff #https://news.ycombinator.com vs #@local-notes.md
 
 Both `#example.com` (bare domain) and `#https://example.com/api` (full URL) work. On submit the page is fetched, the boilerplate is stripped, and the main content is converted to markdown by [defuddle](https://github.com/kepano/defuddle) before it reaches the model. Each URL renders as a green `read <url>` line — identical to the `read` tool and to `#@file` — and `ctrl+o` expands it to the extracted markdown. The `#` trigger stays in your message exactly as you typed it, so cancelling and re-opening, forking, or re-submitting re-fetches the page.
 
+While a page is being fetched, a spinner above the editor shows the host and elapsed time. Press `esc` to skip that URL: it stays as written and the rest of your prompt goes ahead.
+
 Before / after:
 
 ```text

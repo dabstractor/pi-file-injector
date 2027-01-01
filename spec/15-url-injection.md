@@ -171,63 +171,37 @@ unhandled content-type, or any thrown error in the pipeline → token left verba
 block appended. Never throw out of the handler; never lose the prompt. (Mirrors §5.4
 and implementation note §12.5.)
 
-### 3.6 Download feedback (footer loading indicator)
+### 3.6 Download feedback (loading indicator)
 
-**Problem.** The fetch runs *synchronously inside the `input` event handler* — before
-the agent streams — so by default there is **zero user feedback** until every `#<url>` in
-the prompt has been downloaded and extracted (up to `URL_TIMEOUT_MS` × N, §3.3). The
-existing §5.5 notify only fires *after* `injectFiles` resolves; it cannot cover the wait.
+**Problem.** The fetch is awaited inside the `input` event handler, before the agent
+streams, so without feedback the prompt looks stuck until every `#<url>` has been
+downloaded and extracted (up to `URL_TIMEOUT_MS` × N, §3.3). Pi's `setWorkingMessage` /
+`setWorkingIndicator` don't help: that loader only shows while the agent is streaming.
 
-**Why the obvious knob is wrong.** Pi's `ctx.ui.setWorkingMessage` /
-`setWorkingIndicator` customize the streaming loader, but that loader renders **iff
-`session.isStreaming`** — which is `false` during the `input` phase (the model has not
-been called yet). They are therefore useless for the download wait.
-
-**Mechanism — a footer status row.** The documented in-handler surface is
-`ctx.ui.setStatus(key, text)` (`setExtensionStatus` → `ui.requestRender()` repaints the
-footer immediately). Because `injectFiles` `await`s each fetch, an `setInterval`-driven
-braille glyph animates the row in parallel:
+**Mechanism: a widget above the editor** (`ctx.ui.setWidget` with a component factory),
+redrawn every 80 ms:
 
 ```
-⠹ Fetching example.com…
+⠹ Fetching example.com… 3s · esc to skip
 ```
 
-The label is the URL **host** only (footer brevity) and updates **per URL** as each fetch
-begins, so a multi-URL prompt shows progress across its targets.
+It shows the URL host and, from one second on, the elapsed time. Both reset for each URL.
+`setStatus` is not used because statuses live in the footer, and a custom footer
+(`ctx.ui.setFooter`) may not render them.
 
-**Pole position on the status line.** Pi renders *all* extension statuses (`setStatus`)
-on a single shared footer line, sorted **alphabetically by key** (`localeCompare`), then
-**truncated to terminal width** — the key itself is invisible; only `text` renders. A plain
-`"file-injector"` key sorts among other extensions' statuses, so when others sort earlier
-the spinner lands at the right end and is the first to be truncated (the "cut off / near
-the end" symptom). The status therefore uses a leading-`!` key (`!file-injector`): under
-`localeCompare` punctuation sorts before every letter key, so the spinner takes **pole
-position** (leftmost) and survives the line's width truncation — the other statuses get
-pushed right / cut instead. This is defensible rather than anti-social queue-jumping: the
-status occupies the row **only while a download is in flight** (`stop()` removes it), so it
-claims the front exclusively when it is the operation the user is waiting on. (There is no
-priority / primary-status API on the footer — the sort key is the only lever.)
+**Esc skips the current URL.** While the widget is up, `ctx.ui.onTerminalInput` consumes
+Esc. A press aborts that one fetch, which takes the normal failure path (§3.5): the token
+stays verbatim, a notify says it was skipped, and the remaining URLs and the prompt carry
+on. Key repeats and releases are ignored, so holding Esc skips only one URL.
 
-**The progress seam.** `injectFiles` gains a 6th optional param,
-`onUrlFetch?: (url: string) => void`. It is invoked **once per real fetch**, *after* the
-shape gate + code-extension deny-list + dedup, and *immediately before* network egress —
-so the indicator only ever spins for a fetch that is actually about to happen (never for a
-gated `#main.go` or a deduped repeat). The input handler wires this callback to the
-spinner controller; direct/test callers omit it (a no-op). This keeps `injectFiles` a
-pure data function while the handler owns all UI.
+**The seam.** `injectFiles` takes an optional 6th param,
+`onUrlFetch?: (url: string, skip: () => void) => void`. It is called once per real fetch,
+after the shape gate, code-extension deny-list and dedup, and immediately before network
+egress. Calling `skip` abandons that fetch. The input handler owns all UI.
 
-**Lifecycle.** The spinner is constructed at the top of the `input` handler and torn down
-in a `finally` around the `injectFiles` `await`, so the interval is cleared and the footer
-row reset (`setStatus("file-injector", undefined)`) on **every** exit path — success,
-`!injected` early-return, or a future throw (`injectFiles` itself never throws: each
-`injectUrl` is internally isolated, §3.5).
-
-**Scope / guards.** TUI-only and feature-detected: the controller is constructed only when
-`ctx.hasUI && typeof ctx.ui.setStatus === "function"`. In headless `print` / `json` / RPC
-modes (`hasUI === false`) and in any minimal ctx lacking `setStatus`, no controller is
-built, the `onUrlFetch` passthrough is `undefined`, `injectFiles` never calls back, and **no
-timer is ever scheduled** (mirrors the `addAutocompleteProvider` feature-gate style in
-§14). The spinner is independent of, and never suppresses, the post-injection §5.5 notify.
+**Lifecycle and guards.** The widget, timer and key listener are created on the first
+fetch and removed in a `finally` around `injectFiles`. The indicator exists only when
+`ctx.mode === "tui"`; in RPC, print and json modes no timer is scheduled.
 
 ---
 
