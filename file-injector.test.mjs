@@ -954,6 +954,18 @@ await runCase("F4", "F4 — notify wording (1 whole / N whole)", async () => {
   assert(rec2.notify && rec2.notify.m === "#@ injected 2 whole", `plural prompt must say '2 whole', got ${JSON.stringify(rec2.notify && rec2.notify.m)}`);
 });
 
+await runCase("F4b", "F4b — notify wording: a line-range slice is 'partial', not 'whole'", async () => {
+  for (const [text, want] of [
+    ["Review #@a.ts:1", "#@ injected 1 partial"],
+    ["Review #@a.ts:1-2", "#@ injected 1 partial"],
+    ["Diff #@a.ts:1 vs #@b.ts", "#@ injected 1 whole, 1 partial"],
+  ]) {
+    const { ctx, rec } = makeMockCtx(TMPDIR);
+    await captureHandler().cb({ text, source: "interactive", images: [] }, ctx);
+    assert(rec.notify && rec.notify.m === want, `${text}: expected '${want}', got ${JSON.stringify(rec.notify && rec.notify.m)}`);
+  }
+});
+
 // ── U1: Unicode word-boundary regression (Issue 5) ────────────────────────────
 await runCase("U1", "U1 — Unicode word-boundary: #@ does not fire mid-word in any language", async () => {
   // Issue 5 regression guard. FILE_INJECT_RE is now /(^|(?<![\p{L}\p{N}_]))#@(\S+)/gu (P1.M1.T2.S1): the
@@ -3253,7 +3265,7 @@ await runCase("LINE-8", "LR-1: tight budget + #@huge.log:1-999999 → kind:'page
   assert(d.chars === expectedSliceLen, `chars = slice length (covers the file), got ${d.chars}`);
   assert(d.range === `:${resumeLine}-`, `range must be :${resumeLine}-, got ${d.range}`);
   assert(d.pagedHeadLines === headLines, `pagedHeadLines must be ${headLines}, got ${d.pagedHeadLines}`);
-  assert(r.blocks[0].startsWith('<file name="' + HUGE + '">') && r.blocks[0].length < HUGE_LOG_CONTENT.length,
+  assert(r.blocks[0].startsWith('<file name="' + HUGE + '" lines="1-' + headLines + '">') && r.blocks[0].length < HUGE_LOG_CONTENT.length,
     "blocks[0] must be the HEAD block, not the full content");
   assert(r.blocks[1].includes("offset:" + resumeLine), `directive must resume at file line ${resumeLine}`);
 });
@@ -3290,7 +3302,7 @@ await runCase("LINE-8b", "LR-1 file-coordinates: #@huge.log:3-999999 → resume 
   assert(r.blocks[1].includes("offset:" + resumeLine), `directive must resume at file line ${resumeLine} (startLine 3 + head lines)`);
   assert(!r.blocks[1].includes("offset:" + (1 + headLines)),
     `SMOKING-GUN: slice-relative offset:${1 + headLines} must be ABSENT (file coordinates, not slice-relative — PRD §17.5)`);
-  assert(r.blocks[0].startsWith('<file name="' + HUGE + '">') && r.blocks[0].length < HUGE_LOG_CONTENT.length,
+  assert(r.blocks[0].startsWith('<file name="' + HUGE + '" lines="3-' + (resumeLine - 1) + '">') && r.blocks[0].length < HUGE_LOG_CONTENT.length,
     "blocks[0] must be the HEAD block (of the slice), not the full content");
 });
 
@@ -3308,6 +3320,30 @@ await runCase("LINE-12", "LR-5: #@lr5_five.txt:2-100000 (5-line file) → range 
   assert(d.lines === 4, `4 lines delivered (2–5), got ${d.lines}`);
   assert(hasBlock(r, "l2\nl3\nl4\nl5"), `body must be lines 2-5, got ${JSON.stringify(r.blocks)}`);
   assert(!hasBlock(r, "l1\n"), "line 1 must be absent");
+});
+
+await runCase("LINE-13", "a slice's <file> tag carries lines=; whole files don't; offsets, renderer and prior-block dedup accept it", async () => {
+  const r = await mod.injectFiles("See #@a.ts:2-3, #@a.ts:1 and #@b.ts", [], FIX);
+  assert(r.blocks[0].startsWith(`<file name="${A_TS}" lines="2-3">\n`), `range tag, got ${r.blocks[0].slice(0, 120)}`);
+  assert(r.blocks[1].startsWith(`<file name="${A_TS}" lines="1">\n`), `single-line tag, got ${r.blocks[1].slice(0, 120)}`);
+  assert(r.blocks[2].startsWith(`<file name="${B_TS}">\n`), "whole-file tag unchanged");
+  // expanded view: offsets must recover the exact slice body
+  const content = r.blocks.join("\n\n");
+  const d = mod.computeDetailOffsets(r.blocks, r.details)[0];
+  const body = A_TS_CONTENT.split("\n").slice(1, 3).join("\n");
+  assert(content.slice(d.contentStart, d.contentStart + d.contentLen) === body, "offset slice === lines 2-3");
+  // a prior slice in the prompt claims only that range
+  const prior = `<file name="${A_TS}" lines="2-3">\nx\n</file>\n`;
+  assert((await mod.injectFiles(prior + "#@a.ts:2-3", [], FIX)).injected === 0, "same prior range dedups");
+  assert((await mod.injectFiles(prior + "#@a.ts", [], FIX)).injected === 1, "prior slice must not suppress the whole file");
+});
+
+await runCase("LINE-14", "a paged slice's directive stops at the requested end; a whole file's doesn't mention one", async () => {
+  const r = await mod.injectFiles("See #@huge.log:3-20000", [], PAGED_FIX);
+  assert(r.paged === 1, `must page, got ${r.paged}`);
+  assert(r.blocks[1].includes("stop after line 20000,"), `directive must be bounded, got ${r.blocks[1]}`);
+  const w = await mod.injectFiles("See #@huge.log", [], PAGED_FIX);
+  assert(w.paged === 1 && !w.blocks[1].includes("stop after"), "whole-file directive unchanged");
 });
 
 // LINE-9 — LR-2 (§3 claim-by-type): images/binaries claim the BARE abs — a range is meaningless identity for

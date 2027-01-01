@@ -79,7 +79,7 @@ The model drives the paging across the turn. The extension cannot issue tool cal
 
 **Scope.** Paged delivery applies to text only (including markdown). Images are resized and attached (§5.2) — they are never paged, but they *do* consume budget (§5.6.2). Non-image binaries get a note instead of bytes (§5.3). All three types — text, image, binary note — subtract from the shared `remaining` so the total accounts for every file.
 
-**Notify.** Surface the mode, guarded on `ctx.hasUI`: `#@ injected N whole` versus `#@ injected N whole, M paged`. `N` and `M` span the whole recursion — top-level files plus every transitive import.
+**Notify.** Surface the mode, guarded on `ctx.hasUI`: `#@ injected N whole` versus `#@ injected N whole, M paged`. Line-range slices delivered in full count as `partial`, e.g. `#@ injected 1 whole, 1 partial` (`0 whole` is omitted when there are partials). `N` and `M` span the whole recursion — top-level files plus every transitive import.
 
 **Constants.** `PAGED_THRESHOLD = 0.6`, `MARGIN = 8192`, `HEAD_CHARS = 8192` (UTF-16 code units, roughly the `read` tool's default 2000-line page), `READ_LIMIT = 2000` (the `read` tool's `DEFAULT_MAX_LINES`, emitted in the directive), `DEFAULT_RESERVE = 8192`, `IMAGE_FALLBACK_TOKENS = 2805`.
 

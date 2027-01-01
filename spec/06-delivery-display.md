@@ -13,6 +13,13 @@ Each delivered file is still serialized exactly as Pi's own CLI `@file` expansio
 </file>
 ```
 
+**Line-range slice** (§17) → the same block plus a `lines` attribute holding the delivered (clamped) range, `N` or `N-M`. On a paged slice the head block's `lines` covers its complete lines, and the directive ends with `; stop after line <M>, the end of the requested range`:
+```
+<file name="/absolute/path/to/file.ts" lines="10-15">
+<lines 10-15>
+</file>
+```
+
 **Image file** → an `ImageContent` block is attached to the **user message** (via the `input` transform's `images`, §6.4) **and** a text reference tag is emitted in the custom-message content:
 ```
 <file name="/absolute/path/to/img.png"><optional dimension hints></file>

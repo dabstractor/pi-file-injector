@@ -374,9 +374,10 @@ export function isBinary(buf: Buffer): boolean {
   return false;
 }
 
-/** PRD §6.1 / processFileArguments line-59 parity — minus the trailing \n (assembly join owns it). */
-export function formatTextFileBlock(abs: string, content: string): string {
-  return '<file name="' + abs + '">\n' + content + '\n</file>';
+/** PRD §6.1 / processFileArguments line-59 parity — minus the trailing \n (assembly join owns it).
+ *  `lines` ("N" / "N-M") marks a line-range slice, so the model knows the block is not the whole file. */
+export function formatTextFileBlock(abs: string, content: string, lines?: string): string {
+  return '<file name="' + abs + '"' + (lines ? ' lines="' + lines + '"' : '') + '>\n' + content + '\n</file>';
 }
 
 /** PRD §5.2/§6.1 / processFileArguments lines 49/52 parity. Empty/undefined hint => <file name="ABS"></file>. */
@@ -432,9 +433,10 @@ function headCompleteLineCount(head: string): number {
  *  The wording follows the PRD §6.1 template exactly: `<paged: <len> chars; head delivered <injectedLines>
  *  complete lines; read the rest …>` — `len` is the content LENGTH in UTF-16 code units (labeled
  *  "chars" per PRD §6.1, NOT "bytes"; a multibyte char is still one code unit here, so "bytes" would be
- *  a mislabel for magnitude). */
-export function formatPagedDirectiveBlock(abs: string, len: number, startLine: number, injectedLines: number): string {
-  return '<file name="' + abs + '"><paged: ' + len + ' chars; head delivered ' + injectedLines + ' complete lines; read the rest with the read tool at offset:' + startLine + ', limit:' + READ_LIMIT + ', incrementing offset by ' + READ_LIMIT + ' until done></file>';
+ *  a mislabel for magnitude). `endLine` (line-range slices only) bounds the read at the slice's last line;
+ *  without it the model would page past the requested range to EOF. */
+export function formatPagedDirectiveBlock(abs: string, len: number, startLine: number, injectedLines: number, endLine?: number): string {
+  return '<file name="' + abs + '"><paged: ' + len + ' chars; head delivered ' + injectedLines + ' complete lines; read the rest with the read tool at offset:' + startLine + ', limit:' + READ_LIMIT + ', incrementing offset by ' + READ_LIMIT + ' until done' + (endLine !== undefined ? '; stop after line ' + endLine + ', the end of the requested range' : '') + '></file>';
 }
 
 /** §6.3 — the INNER text of a paged directive block (the `<paged: …>` resume instructions), for the expanded view.
@@ -451,7 +453,7 @@ function extractDirectiveInner(block: string): string {
  *  undefined if the block does not match the opener (defensive — image/binary/F5/paged-directive blocks
  *  all use the same opener, so the path is always present for real emissions). */
 function blockPath(block: string): string | undefined {
-  const m = /^<file name="([^"]+)">/.exec(block);
+  const m = /^<file name="([^"]+)"(?: lines="[^"]*")?>/.exec(block);
   return m ? m[1] : undefined;
 }
 
@@ -1046,7 +1048,7 @@ async function injectUrl(url: string, state: State, ctx: Ctx): Promise<boolean> 
 // are co-emitted in the same pre-order emission order (PRD §6.4), so they align by index. DEFENSIVE: never
 // throws (PRD §12.23) — a thrown renderer is caught by CustomMessageComponent → Pi's default purple box
 // (acceptable but not the goal).
-const FILE_BLOCK_RE = /<file name="([^"]+)">([\s\S]*?)<\/file>/g;
+const FILE_BLOCK_RE = /<file name="([^"]+)"(?: lines="[^"]*")?>([\s\S]*?)<\/file>/g;
 
 /**
  * PRD §6.3 — the MessageRenderer for customType "fileInjector.injected". Draws a green (toolSuccessBg) Box
@@ -1497,8 +1499,9 @@ export function emitText(abs: string, content: string, state: State, startLine?:
       const head = headSlice(content);
       const headLines = headCompleteLineCount(head);
       const resumeLine = startLine + headLines; // 1-indexed file line AFTER the head's complete lines
-      const directiveBlock = formatPagedDirectiveBlock(abs, content.length, resumeLine, headLines);
-      state.blocks.push(formatTextFileBlock(abs, head));
+      const directiveBlock = formatPagedDirectiveBlock(abs, content.length, resumeLine, headLines, deliveredEnd);
+      const headEnd = Math.max(startLine, resumeLine - 1); // last COMPLETE line in the head (a partial tail line is re-read)
+      state.blocks.push(formatTextFileBlock(abs, head, startLine === headEnd ? `${startLine}` : `${startLine}-${headEnd}`));
       state.blocks.push(directiveBlock);
       state.details.push({ path: abs, kind: "paged", chars: content.length, range: `:${resumeLine}-`, pagedHeadLines: headLines, directive: extractDirectiveInner(directiveBlock) }); // paged-resume display `:${resumeLine}-`, NOT rangeSuffix (the delivered range)
       state.paged++;
@@ -1557,7 +1560,7 @@ const resumeLine = headLines + 1; // 1-indexed: first line AFTER the complete li
 function emitWholeText(abs: string, content: string, state: State, rangeSuffix?: string): void {
   const fileCost = Math.ceil(content.length / 4); // O-3 heuristic (no string estimator exported)
   const lineCount = countLines(content); // wc-l semantics (consistent with range validation; empty → 0)
-  state.blocks.push(formatTextFileBlock(abs, content));
+  state.blocks.push(formatTextFileBlock(abs, content, rangeSuffix?.slice(1))); // ":N-M" → lines="N-M"
   state.details.push(rangeSuffix === undefined
     ? { path: abs, kind: "text", chars: content.length, lines: lineCount } // §12.22 — offsets computed by computeDetailOffsets in before_agent_start
     : { path: abs, kind: "text", chars: content.length, lines: lineCount, range: rangeSuffix }); // LR-5 — the DELIVERED (clamped) range
@@ -1663,8 +1666,8 @@ export async function injectFiles(
   // prior set SEEDS state.injectedSet, which is also grown by each within-run delivery below — the
   // two were separate locals before; they collapse here into one accumulator ("paths already claimed").
   const priorPaths = new Set<string>();
-  for (const m of text.matchAll(/<file name="([^"]+)">/g)) {
-    priorPaths.add(m[1]);
+  for (const m of text.matchAll(/<file name="([^"]+)"(?: lines="([^"]*)")?>/g)) {
+    priorPaths.add(m[2] ? `${m[1]}:${m[2]}` : m[1]); // a slice claims path:N-M (claimKey shape), never the whole file
   }
 
   // SHARED STATE (PRD §9) — ONE object threaded through the loop (and, later, through a recursive
@@ -1879,7 +1882,7 @@ export default function (pi: ExtensionAPI) {
 
     // §5.5 Notify — trigger-aware wording, guarded on ctx.hasUI (PRD §5.5 Notify; headless print/json modes have no ctx.ui).
     // Three branches from the details[].kind breakdown (NO new return field / State change):
-    //   • urlCount === 0 (files only)        → "#@ injected N whole[, M paged]" — byte-for-byte the ORIGINAL string
+    //   • urlCount === 0 (files only)        → "#@ injected N whole[, K partial][, M paged]" — without ranges, byte-for-byte the ORIGINAL string
     //     (file-injector.test.mjs Case 9 + the notify cluster assert this verbatim; URLs never increment paged).
     //   • fileCount === 0 (URLs only)        → "injected N URL[s]" — no '#@' reference, no whole/paged axis
     //     (URLs can never be paged: injectUrl returns false on over-budget with NO paging).
@@ -1892,18 +1895,25 @@ export default function (pi: ExtensionAPI) {
     const isUrlDelivered = (d: { path: string }) => /^https?:\/\//i.test(d.path);
     const urlCount = details.filter((d) => d.kind === "url" || (d.kind === "image" && isUrlDelivered(d))).length; // text/html/json/xml URLs (kind "url") + URL-delivered images (kind "image" w/ scheme path)
     const fileCount = injected - urlCount; // non-url kinds (local text/image/binary/paged) are all files
+    // A line-range slice (`#@a.ts:10-15`) delivered in full is "partial", never "whole". A slice that had to be
+    // paged is kind:"paged" and stays on the paged axis. "0 whole" is dropped when partials are present.
+    const partial = details.filter((d) => d.kind === "text" && d.range !== undefined).length;
+    const whole = fileCount - paged - partial; // paged/partial ⊆ files (URLs never page or slice) → whole ≥ 0
+    const fileMsg = "#@ injected " + [
+      whole > 0 || partial === 0 ? `${whole} whole` : "",
+      partial > 0 ? `${partial} partial` : "",
+      paged > 0 ? `${paged} paged` : "",
+    ].filter(Boolean).join(", ");
     let msg: string;
     if (urlCount === 0) {
-      // FILES ONLY — byte-for-byte the ORIGINAL string (Case 9 / notify cluster assert this verbatim).
-      const whole = injected - paged;
-      msg = `#@ injected ${whole} whole${paged > 0 ? `, ${paged} paged` : ""}`;
+      // FILES ONLY — without line ranges, byte-for-byte the ORIGINAL string (Case 9 / notify cluster assert this verbatim).
+      msg = fileMsg;
     } else if (fileCount === 0) {
       // URLS ONLY — no '#@', no whole/paged axis (BUG-002: was incorrectly "#@ injected 1 whole").
       msg = `injected ${urlCount} URL${urlCount > 1 ? "s" : ""}`;
     } else {
-      // MIXED — files keep the '#@ injected … whole[, … paged]' axis, then append the URL count.
-      const fileWhole = fileCount - paged; // paged ⊆ files (URLs never page) → fileWhole ≥ 0
-      msg = `#@ injected ${fileWhole} whole${paged > 0 ? `, ${paged} paged` : ""}, ${urlCount} URL${urlCount > 1 ? "s" : ""}`;
+      // MIXED — files keep their '#@ injected …' axis, then append the URL count.
+      msg = `${fileMsg}, ${urlCount} URL${urlCount > 1 ? "s" : ""}`;
     }
     if (ctx.hasUI) ctx.ui.notify(msg, "info"); // §5.5 trigger-aware wording; guarded for print/json headless modes (api_verification §5)
     return { action: "transform" as const, text: event.text, images }; // §6.4 — text VERBATIM (event.text, unchanged; the prompt is never modified so cancel/fork/re-open re-triggers injection; §13.8)
