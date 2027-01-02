@@ -211,6 +211,7 @@ URL injection is on by default. Set `enableUrls` to `false` to disable **all** n
 - **Only markdown is scanned.** A `#@` inside an injected `.ts`, `.json`, image, or any other non-markdown file is inert — only `.md`/`.markdown` pull in further files.
 - **Bare-`@` imports stay inside markdown.** Even with `markdownBareAtImports` on, a bare `@path` in your prompt is never injected — the setting only changes what a delivered markdown file pulls in. `#@` remains the sole prompt-level trigger.
 - **No autocomplete for in-file imports.** The `#@` path completer runs in the editor prompt only. Import directives live inside markdown files (written by hand), where your editor's normal file completion applies.
+- **URLs that can't be read** are left as written, with a short `Couldn't read <host>` notice.
 - **URLs: 20 s fetch timeout.** A page that doesn't respond in 20 seconds is left as written.
 - **URLs: 1 MB response cap.** A page whose body exceeds 1 MB is left as written (not paged).
 - **URLs: no caching.** Every injection fetches fresh — cancelling and re-opening, forking, or re-submitting re-fetches the page.

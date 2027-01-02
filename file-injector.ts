@@ -913,6 +913,11 @@ async function readBytesCapped(res: Response, cap: number): Promise<Buffer | nul
   return Buffer.concat(chunks); // raw bytes — no decode
 }
 
+/** Short name for a URL in UI messages: its host, or the raw text when it doesn't parse. */
+function urlHost(url: string): string {
+  try { return new URL(url).host || url; } catch { return url; }
+}
+
 /**
  * §3 — fetch a URL and inject its content into `state`, routing by Content-Type:
  *   • text/html | application/xhtml (or sniffed leading '<' when the Content-Type is
@@ -928,7 +933,7 @@ async function readBytesCapped(res: Response, cap: number): Promise<Buffer | nul
  * shared `remaining` (like any delivered file) and bumps state.count.
  *
  * §3.4 SPA fallback: if defuddle yields < URL_MIN_CONTENT chars (a JS-rendered shell), leave the token
- * verbatim AND emit a notify (guarded on ctx.hasUI): "#<url>: page appears JS-rendered; left as reference".
+ * verbatim. Like every other false return, the caller reports it as "Couldn't read <host>".
  *
  * §3.5 NEVER THROWS: non-2xx / DNS / TLS / timeout / cap / over-budget / empty-extraction / unhandled
  * content-type / ANY thrown error → return false (verbatim, no block appended). The whole body is wrapped
@@ -937,7 +942,7 @@ async function readBytesCapped(res: Response, cap: number): Promise<Buffer | nul
  * @returns true iff a block (and/or image) was emitted (count bumped exactly once); false → verbatim.
  *          PRIVATE — consumed by the URL loop in injectFiles (T2.S3); exercised via injectFiles in tests.
  */
-async function injectUrl(url: string, state: State, ctx: Ctx, skip?: AbortSignal): Promise<boolean> {
+async function injectUrl(url: string, state: State, skip?: AbortSignal): Promise<boolean> {
   const ctrl = new AbortController();
   skip?.addEventListener("abort", () => ctrl.abort(), { once: true }); // §3.6 user pressed Esc → same verbatim path as a timeout
   const to = setTimeout(() => ctrl.abort(), URL_TIMEOUT_MS); // §3.3 guard 1
@@ -1014,12 +1019,13 @@ async function injectUrl(url: string, state: State, ctx: Ctx, skip?: AbortSignal
         // (C) defuddle reads getComputedStyle
         doc.defaultView.getComputedStyle = () => ({ display: "" });
       doc.URL = url; // (B) set base URL AFTER parsing
+      // defuddle's metadata step reads location, not URL. Without it, it guesses from the page's own metadata,
+      // joins several JSON-LD urls with ", ", fails to parse that, and console.warns a raw TypeError over the TUI.
+      Object.defineProperty(doc, "location", { value: { href: url }, configurable: true });
       const r = await Defuddle(doc as Document, url, { markdown: true }); // (A) async FUNCTION; result.content IS markdown
       const md = (r.content ?? "").trim();
       if (md.length < URL_MIN_CONTENT) {
-        // §3.4 SPA / empty-extraction
-        if (ctx.hasUI) ctx.ui?.notify(`${url}: page appears JS-rendered; left as reference`, "info");
-        return false; // verbatim + notify
+        return false; // §3.4 SPA / empty-extraction → verbatim
       }
       body = (r.title ? `# ${r.title}\n\n` : "") + md; // r.title: required string, may be ""
     } else if (isRawText) {
@@ -1190,7 +1196,7 @@ type Ctx = {
   getContextUsage?: () =>
     { tokens: number | null; contextWindow: number; percent: number | null } | undefined;
   model?: { contextWindow: number; maxTokens: number } | undefined;
-  hasUI?: boolean; // §3.4 SPA fallback — emit a notify guarded on ctx.hasUI (the real pi ctx already has this)
+  hasUI?: boolean; // URL failure / range notices are guarded on ctx.hasUI (the real pi ctx already has this)
   // §3.4 SPA notify target. The param type mirrors pi's ExtensionUIContext.notify union exactly
   // ("info" | "warning" | "error") so this widened local Ctx stays ASSIGNABLE to the real ExtensionContext
   // passed at L1460 (a looser `level: string` would fail contravariant param checking under --strict).
@@ -1734,7 +1740,9 @@ export async function injectFiles(
           state.injectedSet.add(abs);
           const skip = new AbortController();
           onUrlFetch?.(abs, () => skip.abort()); // §3.6 — fire AFTER gating+dedup, immediately before network egress, so the indicator only shows for a REAL fetch
-          await injectUrl(abs, state, ctx, skip.signal);
+          const ok = await injectUrl(abs, state, skip.signal);
+          // Skipping already shows its own notice, so only report real failures here.
+          if (!ok && !skip.signal.aborted && ctx.hasUI) ctx.ui?.notify(`Couldn't read ${urlHost(abs)}`, "warning");
         }
       }
     }
@@ -1839,7 +1847,7 @@ function makeUrlFetchIndicator(ui: IndicatorUi): { onFetch: (url: string, skip: 
 
   return {
     onFetch(url, skip) {
-      try { host = new URL(url).host || url; } catch { host = url; }
+      host = urlHost(url);
       startedAt = Date.now();
       skipCurrent = skip;
       if (!teardown) show();

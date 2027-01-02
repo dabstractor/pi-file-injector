@@ -889,10 +889,10 @@ await runCase("FAIL-6", "guard: over-budget (remaining≈10) → verbatim, NO pa
 });
 
 // FAIL-7 — SPA / empty-extraction (§3.4). defuddle yields < URL_MIN_CONTENT(200) chars ⇒ false +
-// ctx.ui.notify("<url>: page appears JS-rendered; left as reference", "info") (guarded on ctx.hasUI).
+// ctx.ui.notify("Couldn't read <host>", "warning") (guarded on ctx.hasUI).
 // A deliberately minimal `<p>short</p>` HTML keeps the extracted markdown WELL under 200 so the SPA
 // branch fires deterministically; we assert on the NOTIFY behavior (robust) rather than a fragile char count.
-await runCase("FAIL-7", "guard: SPA <200 chars → verbatim + notify (ctx.hasUI===true, type 'info')", async () => {
+await runCase("FAIL-7", "guard: SPA <200 chars → verbatim + notify (ctx.hasUI===true, type 'warning')", async () => {
   const prompt = "Read #example.com";
   const { ctx, notes } = ctxWithNotifySpy();
   try {
@@ -901,8 +901,47 @@ await runCase("FAIL-7", "guard: SPA <200 chars → verbatim + notify (ctx.hasUI=
     assert(r.text === prompt, `text must be verbatim, got ${JSON.stringify(r.text)}`);
     assert(r.injected === 0, `SPA → verbatim; injected=${r.injected}`);
     assert(r.blocks.length === 0, "no block appended on failure");
-    assert(notes.some((n) => n.m.includes("page appears JS-rendered; left as reference")), `SPA notify must fire; notes=${JSON.stringify(notes)}`);
-    assert(notes.some((n) => n.t === "info"), `SPA notify type must be 'info'; notes=${JSON.stringify(notes)}`);
+    assert(notes.length === 1 && notes[0].m === "Couldn't read example.com" && notes[0].t === "warning", `notes=${JSON.stringify(notes)}`);
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+// META-1 — several JSON-LD urls in the page's metadata made defuddle console.warn a raw TypeError.
+await runCase("META-1", "multiple JSON-LD urls → injected, no console output, no notify", async () => {
+  const { ctx, notes } = ctxWithNotifySpy();
+  const origWarn = console.warn;
+  const raw = [];
+  try {
+    console.warn = (...a) => { raw.push(a); };
+    const ld = '<script type="application/ld+json">[{"@type":"WebSite","url":"https://example.com"},{"@type":"BlogPosting","url":"https://example.com/blog"}]</script>';
+    globalThis.fetch = async () => makeRes({ ct: "text/html", body: RICH_HTML.replace("</head>", ld + "</head>") });
+    const r = await mod.injectFiles("Read #example.com/blog", [], ctx, false, true);
+    assert(r.injected === 1, `page must inject; injected=${r.injected}`);
+    assert(raw.length === 0, `console.warn must stay silent; got ${raw.length}`);
+    assert(notes.length === 0, `notes=${JSON.stringify(notes)}`);
+  } finally {
+    console.warn = origWarn;
+    globalThis.fetch = origFetch;
+  }
+});
+
+// NOTE-1 — every kind of failure shows the same tiny notice, including a URL that doesn't parse at all.
+await runCase("NOTE-1", "unreadable URL → one \"Couldn't read <host>\" notify", async () => {
+  const cases = [
+    ["#example.com/x", "example.com", async () => makeRes({ status: 404, ok: false })],
+    ["#example.com/x", "example.com", async () => makeRes({ ct: "application/pdf", body: "%PDF" })],
+    ["#example.com/x", "example.com", async () => { throw new TypeError("fetch failed"); }],
+    ["#https://[bad", "https://[bad", async (u) => { new URL(u); }],
+  ];
+  try {
+    for (const [prompt, host, stub] of cases) {
+      const { ctx, notes } = ctxWithNotifySpy();
+      globalThis.fetch = stub;
+      const r = await mod.injectFiles(prompt, [], ctx, false, true);
+      assert(r.injected === 0 && r.text === prompt, `${prompt}: must stay verbatim`);
+      assert(notes.length === 1 && notes[0].m === `Couldn't read ${host}` && notes[0].t === "warning", `${prompt}: notes=${JSON.stringify(notes)}`);
+    }
   } finally {
     globalThis.fetch = origFetch;
   }
