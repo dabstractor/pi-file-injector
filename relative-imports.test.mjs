@@ -468,6 +468,48 @@ await test("E3: top-level absolute and tilde tokens ARE allowed (contrast with m
   assert(has(blocksText(out), "ABS-OK"), `top-level absolute paths must resolve (only markdown is relative-only); injected=${out.injected}`);
 });
 
+console.log("\nGROUP F — paths with spaces");
+
+for (const [form, name] of [
+  ['#@"my file.txt"', "my file.txt"],
+  ["(see #@'my file.txt').", "my file.txt"],
+  ["#@my\\ file.txt, please", "my file.txt"],
+  ["#@copy\\ \\(1\\)", "copy (1)"],
+  ['#@"sub dir/#@odd name.txt"', "sub dir/#@odd name.txt"],
+]) {
+  await test(`F1: ${form}`, async () => {
+    const root = newRoot();
+    mk(root, name, "SPACED-OK");
+    const out = await run(root, form);
+    assert(out.injected === 1 && has(blocksText(out), "SPACED-OK"), `injected=${out.injected}`);
+  });
+}
+
+await test("F2: line range after the closing quote or an escaped path", async () => {
+  for (const form of ['#@"my file.txt":2', "#@my\\ file.txt:2"]) {
+    const root = newRoot();
+    mk(root, "my file.txt", "ONE\nTWO\nTHREE\n");
+    const t = blocksText(await run(root, form));
+    assert(has(t, "TWO") && !has(t, "ONE") && !has(t, "THREE"), `${form}: ${t}`);
+  }
+});
+
+await test("F3: markdown imports accept both forms but stay relative-only", async () => {
+  const root = newRoot();
+  mk(root, "b c.md", "HASH-OK");
+  mk(root, "d e.md", "BARE-OK");
+  mk(root, "f g.md", "ABS-NO");
+  mk(root, "a.md", `#@"b c.md" @d\\ e.md #@"${path.join(root, "f g.md")}"`);
+  const t = blocksText(await run(root, "#@a.md", true));
+  assert(has(t, "HASH-OK") && has(t, "BARE-OK") && !has(t, "ABS-NO"), t);
+});
+
+await test("F4: an unquoted space still ends the path; an unclosed quote injects nothing", async () => {
+  const root = newRoot();
+  mk(root, "my file.txt", "NO");
+  for (const p of ["#@my file.txt", '#@"my file.txt']) assert((await run(root, p)).injected === 0, p);
+});
+
 // ─────────────────────────────────────────────────────────────────────────────
 console.log(`\n────────────────────────────────────────\nResult: ${passed} passed, ${failed} failed\n────────────────────────────────────────`);
 process.exit(failed ? 1 : 0);

@@ -176,6 +176,66 @@ export function cleanToken(raw: string): string {
   return s;
 }
 
+/**
+ * Read the path after a `#@`/`@` marker, including paths with spaces:
+ *   "my file.txt", 'my file.txt'  quoted, with an optional :N / :N-M after the closing quote
+ *   my\ file.txt                  backslash-escaped, as shells and terminal drag-and-drop write it
+ * `rest` is the text from the path to the end of its line; `raw` is its leading non-whitespace run.
+ * Returns the candidate paths in the order to try, the source length they span, and whether the path
+ * was explicitly written as one (quoted, or with an escaped space). Quoted text is
+ * taken literally. Escaped text is tried as written first, so Windows separators keep working.
+ */
+function readPathToken(rest: string, raw: string): { tokens: string[]; length: number; explicit: boolean } {
+  const quoted = /^(?:"([^"]+)"|'([^']+)')(:\d+(?:-\d+)?)?/.exec(rest);
+  if (quoted) return { tokens: [(quoted[1] ?? quoted[2]) + (quoted[3] ?? "")], length: quoted[0].length, explicit: true };
+  if (!raw.includes("\\")) return { tokens: [cleanToken(raw)], length: raw.length, explicit: false };
+  const span = /^(?:\\[ \t]|\S)+/.exec(rest)?.[0] ?? raw;
+  let escaped = span;
+  // Trim trailing punctuation like cleanToken, but keep escaped characters such as `\)`.
+  while (escaped && TRAILING_PUNCT.includes(escaped.at(-1)!) && escaped.at(-2) !== "\\") escaped = escaped.slice(0, -1);
+  // The untrimmed form covers names ending in punctuation, such as `copy\ (1)`.
+  return { tokens: [cleanToken(span), unescapePath(span), unescapePath(escaped)], length: span.length, explicit: /\s/.test(span) };
+}
+
+/** Drop the backslash from `\ `, `\(`, `\'` etc. One before a letter or digit is kept (`src\foo`). */
+function unescapePath(s: string): string {
+  return s.replace(/\\([^\p{L}\p{N}])/gu, "$1");
+}
+
+/** The text from `start` to the end of its line. */
+function restOfLine(text: string, start: number): string {
+  return text.slice(start).split(/[\r\n]/, 1)[0];
+}
+
+/** [start, end) spans of `#@` paths that are quoted or have escaped spaces. */
+function explicitPathSpans(text: string): [number, number][] {
+  const spans: [number, number][] = [];
+  for (const m of text.matchAll(FILE_INJECT_RE)) {
+    const start = m.index! + 2;
+    if (start < (spans.at(-1)?.[1] ?? 0)) continue;
+    const { length, explicit } = readPathToken(restOfLine(text, start), m[2]);
+    if (explicit) spans.push([m.index!, start + length]);
+  }
+  return spans;
+}
+
+/** The `#@` path being typed at the end of `before`, or null. `path` is the decoded path so far. */
+function liveToken(before: string): { text: string; path: string; style: "plain" | "double" | "single" | "escaped" } | null {
+  const m = /#@(?:"([^"]*)|'([^']*)|((?!["'])(?:\\[ \t]|[^@\s])*))$/.exec(before);
+  if (!m) return null;
+  if (m[1] !== undefined) return { text: m[0], path: m[1], style: "double" };
+  if (m[2] !== undefined) return { text: m[0], path: m[2], style: "single" };
+  if (/\s/.test(m[3])) return { text: m[0], path: unescapePath(m[3]), style: "escaped" };
+  return { text: m[0], path: m[3], style: "plain" };
+}
+
+/** Decoded path of a completion value (`#@a`, `#@"a b"`, `#@'a b'`, `#@a\ b`). */
+function completionPath(value: string): string {
+  const v = value.replace(/^#?@/, "");
+  const quoted = /^(["'])(.*)\1$/.exec(v);
+  return quoted ? quoted[2] : /\\\s/.test(v) ? unescapePath(v) : v;
+}
+
 /** Optional trailing line range on a token (1-indexed, inclusive).
  *  `#@a.ts:10` → lines 10–10 (single line). `#@a.ts:10-15` → lines 10–15.
  *  Exact path wins at resolve time (a file literally named `a.ts:10` still resolves as-is).
@@ -1236,9 +1296,9 @@ export async function scanTokens(
   baseDir: string,
   opts: { allowAbsTilde: boolean; skipCode: boolean; tryMdExt: boolean; bareAt?: boolean },
   state: State,
-): Promise<{ path: string; startLine?: number; endLine?: number; invalidRange?: true }[]> {
+): Promise<{ path: string; startLine?: number; endLine?: number; invalidRange?: true; notFound?: true }[]> {
   const localSeen = new Set<string>();
-  const out: { path: string; startLine?: number; endLine?: number; invalidRange?: true }[] = [];
+  const out: { path: string; startLine?: number; endLine?: number; invalidRange?: true; notFound?: true }[] = [];
   // §5.6.1 — when scanning markdown content, precompute code regions once and skip `#@` matches whose
   // start index lies inside a fenced block or inline code span (the markdown escape hatch, §4.5 rule 3).
   // null when skipCode:false (top-level user-prompt scan) → inCode is never called → no behavior change.
@@ -1248,30 +1308,41 @@ export async function scanTokens(
   // only the FILE_INJECT_RE matches in index-ascending order (matchAll yields ascending), so the sort is
   // a no-op and the per-candidate body below is byte-for-byte identical to the prior single-loop form.
   // `idx` is retained because it is load-bearing for the code-region exemption (inCode(c.idx, …)).
-  const cands: { idx: number; token: string }[] = [];
-  for (const m of text.matchAll(FILE_INJECT_RE)) cands.push({ idx: m.index!, token: m[2] });
-  if (opts.bareAt) for (const m of text.matchAll(BARE_AT_RE)) cands.push({ idx: m.index!, token: m[2] });
+  const cands: { idx: number; raw: string }[] = [];
+  for (const m of text.matchAll(FILE_INJECT_RE)) cands.push({ idx: m.index!, raw: m[2] });
+  if (opts.bareAt) for (const m of text.matchAll(BARE_AT_RE)) cands.push({ idx: m.index!, raw: m[2] });
   cands.sort((a, b) => a.idx - b.idx);
+  let consumedEnd = 0; // end of the last spaced path; markers inside it are part of that path
   for (const c of cands) {
+    if (c.idx < consumedEnd) continue;
     if (codeRanges && inCode(c.idx, codeRanges)) continue; // §5.6.1 — skip markers inside code
-    const token = cleanToken(c.token); // trim trailing punctuation (§4.3)
-    if (!token) continue; // empty after trim => skip, leave verbatim
-    if (!opts.allowAbsTilde && isAbsoluteOrTilde(token)) continue; // §4.5 — markdown: relative only
-    // Exact token first (a file literally named `a.ts:10` wins). Else strip trailing `:N`/`:N-M` and retry.
-    let abs = await resolveImportPath(token, baseDir, opts.tryMdExt);
+    const start = text.indexOf("@", c.idx) + 1;
+    const { tokens, length, explicit } = readPathToken(restOfLine(text, start), c.raw);
+    if (length > c.raw.length) consumedEnd = start + length;
+    let abs: string | null = null;
     let startLine: number | undefined;
     let endLine: number | undefined;
-    if (!abs) {
+    let invalid: string | undefined;
+    for (const token of tokens) {
+      if (!token) continue; // empty after trim => skip, leave verbatim
+      if (!opts.allowAbsTilde && isAbsoluteOrTilde(token)) continue; // §4.5 — markdown: relative only
+      // Exact token first (a file literally named `a.ts:10` wins). Else strip trailing `:N`/`:N-M` and retry.
+      abs = await resolveImportPath(token, baseDir, opts.tryMdExt);
+      if (abs) break;
       const parsed = splitLineRange(token);
-      // LR-3 — malformed range (`:0`, `:5-3`): the exact path (a literal `a.ts:0` file) had its chance above;
-      // an invalid range is not a path either → surface it as invalidRange so processTokenStream can warn
-      // the user (token stays verbatim, nothing injected). Must run BEFORE the startLine check below.
-      if (parsed.invalid) { out.push({ path: token, invalidRange: true }); continue; }
-      if (parsed.startLine !== undefined && parsed.path !== token) {
-        if (!opts.allowAbsTilde && isAbsoluteOrTilde(parsed.path)) continue;
-        abs = await resolveImportPath(parsed.path, baseDir, opts.tryMdExt);
-        if (abs) { startLine = parsed.startLine; endLine = parsed.endLine; }
-      }
+      if (parsed.invalid) { invalid = token; continue; }
+      if (parsed.startLine === undefined) continue;
+      abs = await resolveImportPath(parsed.path, baseDir, opts.tryMdExt);
+      if (abs) { startLine = parsed.startLine; endLine = parsed.endLine; break; }
+    }
+    // LR-3 — malformed range (`:0`, `:5-3`) that is not a literal filename either: surface it so
+    // processTokenStream can warn the user (token stays verbatim, nothing injected).
+    if (!abs && invalid !== undefined) { out.push({ path: invalid, invalidRange: true }); continue; }
+    // Quotes or `\ ` after `#@` can only mean a file, so say when it isn't there. Plain tokens stay silent.
+    const marker = text.slice(c.idx, start + length);
+    if (!abs && explicit && marker.startsWith("#") && !localSeen.has(marker)) {
+      localSeen.add(marker);
+      out.push({ path: marker, notFound: true });
     }
     if (!abs) continue; // nothing resolved → leave verbatim (missing/dir/non-regular)
     const key = claimKey(abs, startLine, endLine);
@@ -1309,6 +1380,10 @@ async function processTokenStream(
     // (invalid records are never in injectedSet — localSeen would catch repeats but each scan is per-text anyway).
     if (rec.invalidRange) {
       if (ctx.hasUI) ctx.ui?.notify(`#@${rec.path} — not injected (range must be :N or :N-M, M ≥ N ≥ 1)`, "warning");
+      continue;
+    }
+    if (rec.notFound) { // path holds the marker as typed
+      if (ctx.hasUI) ctx.ui?.notify(`${rec.path} — not injected (file not found)`, "warning");
       continue;
     }
     if (state.injectedSet.has(claimKey(rec.path, rec.startLine, rec.endLine))) continue; // same path+range already claimed since scan
@@ -1633,6 +1708,10 @@ async function injectMarkdown(abs: string, content: string, state: State, ctx: C
   // Step 5 — recurse into the resolved imports, depth-first, ENCOUNTER ORDER (pre-order). The injectedSet
   // re-check is belt-and-suspenders (cross-subtree dedup since the scan).
   for (const rec of recs) {
+    if (rec.notFound) { // path holds the marker as typed
+      if (ctx.hasUI) ctx.ui?.notify(`${rec.path} — not injected (file not found)`, "warning");
+      continue;
+    }
     if (state.injectedSet.has(claimKey(rec.path, rec.startLine, rec.endLine))) continue; // already claimed (e.g. by a sibling subtree meanwhile)
     await injectFile(rec.path, state, ctx, rec.startLine, rec.endLine); // claims key, classifies, bumps count, recurses again if markdown
   }
@@ -1718,7 +1797,9 @@ export async function injectFiles(
   // #https://example.com collapse) → await injectUrl (never throws; false → token left verbatim).
   // enableUrls===false → loop body skipped entirely → ZERO network egress (§4 air-gapped opt-out).
   if (enableUrls) {
+    const pathSpans = explicitPathSpans(text);
     for (const m of text.matchAll(URL_INJECT_RE)) {
+      if (inCode(m.index!, pathSpans)) continue; // `#@"notes #example.com/x.md"` names a file, not a URL
       const tok = cleanToken(m[2]);
       if (tok && URL_SHAPE_RE.test(tok)) {
         // [BUG-001] Code-extension deny-list: a scheme-less, PATH-LESS (bare `word.ext`) token
@@ -1982,20 +2063,21 @@ export default function (pi: ExtensionAPI) {
       async getSuggestions(lines, cursorLine, cursorCol, options) {
         const line = lines[cursorLine] ?? "";
         const before = line.slice(0, cursorCol);
-        const m = before.match(/#@([^@\s]*)$/); // our trigger ending at the cursor
-        if (!m) return current.getSuggestions(lines, cursorLine, cursorCol, options); // not #@ → built-in owns it
-        const partial = m[1];
+        const live = liveToken(before); // our trigger ending at the cursor
+        if (!live) return current.getSuggestions(lines, cursorLine, cursorCol, options); // not #@ → built-in owns it
 
-        // Rewrite the '#' immediately before our '@' into a space. The '@', the partial, and the
-        // cursor position are unchanged, so the built-in lists exactly the files it would for a
-        // normal `@<partial>` mention — gitignore-aware, sorted, fuzzy — via `fd`.
-        const hashIdx = cursorCol - partial.length - 2; // index of '#' (before '@' + partial)
-        if (hashIdx < 0) return current.getSuggestions(lines, cursorLine, cursorCol, options);
-        const rewrittenLine = line.slice(0, hashIdx) + " " + line.slice(hashIdx + 1);
+        // Plain path: turn the '#' into a space. The '@', the partial and the cursor are unchanged, so the
+        // built-in lists exactly the files it would for a normal `@<partial>` mention.
+        // Quoted or escaped path: the built-in only knows `@"my fi`, and it pairs quotes across the whole
+        // line, so hand it that form alone on the line.
+        const hashIdx = cursorCol - live.text.length;
         const rewrittenLines = lines.slice();
-        rewrittenLines[cursorLine] = rewrittenLine;
+        rewrittenLines[cursorLine] = live.style === "plain"
+          ? line.slice(0, hashIdx) + " " + line.slice(hashIdx + 1)
+          : ` @"${live.path}`;
+        const innerCol = live.style === "plain" ? cursorCol : rewrittenLines[cursorLine].length;
 
-        const inner = await current.getSuggestions(rewrittenLines, cursorLine, cursorCol, options);
+        const inner = await current.getSuggestions(rewrittenLines, cursorLine, innerCol, options);
         if (options.signal?.aborted || !inner || inner.items.length === 0) return inner; // nothing / aborted
         // Only remap built-in FILE suggestions (prefix `@…`). Enforced per item below (BUG-004):
         // non-string values, values already '#@…', and values NOT starting '@' (e.g. a slash-command
@@ -2006,9 +2088,13 @@ export default function (pi: ExtensionAPI) {
           if (typeof it.value !== "string") return it; // defensive: non-string → untouched
           if (it.value.startsWith("#@")) return it; // already ours
           if (!it.value.startsWith("@")) return it; // non-@ (e.g. '/cmd') → pass through untouched
-          return { ...it, value: "#" + it.value }; // @path → #@path — the ONLY remap
+          const p = completionPath(it.value);
+          // Keep the style being typed; the built-in already double-quotes paths that need it.
+          if (live.style === "single" && !p.includes("'")) return { ...it, value: `#@'${p}'` };
+          if (live.style === "escaped") return { ...it, value: "#@" + p.replace(/[\s\\"'()[\]{}<>;!?&]/g, "\\$&") };
+          return { ...it, value: "#" + it.value }; // @path → #@path
         });
-        return { prefix: `#@${partial}`, items };
+        return { prefix: live.text, items };
       },
       applyCompletion(lines, cursorLine, cursorCol, item, prefix) {
         const inject = prefix.startsWith("#@");
@@ -2022,10 +2108,12 @@ export default function (pi: ExtensionAPI) {
         // from the updated line can duplicate a path. Only rebase a stale suggestion if
         // it still extends the live token; fresh suggestions may be fuzzy matches.
         if (!before.endsWith(prefix)) {
+          const token = inject ? liveToken(before) : null;
           const live = inject
-            ? before.match(/#@[^@\s]*$/)?.[0]
+            ? token?.text
             : before.match(/(?:^|[\s"'=([{<`])(@"[^"]*|@[^\s"]*)$/)?.[1];
-          if (!live || typeof item?.value !== "string" || !item.value.startsWith(live)) {
+          if (!live || typeof item?.value !== "string" ||
+              !(token ? completionPath(item.value).startsWith(token.path) : item.value.startsWith(live))) {
             return { lines, cursorLine, cursorCol };
           }
           prefix = live;
@@ -2035,9 +2123,14 @@ export default function (pi: ExtensionAPI) {
         if (!inject) return current.applyCompletion(lines, cursorLine, cursorCol, item, prefix);
         const start = cursorCol - prefix.length;
         const value = typeof item?.value === "string" ? item.value : "";
+        let after = line.slice(cursorCol);
+        const quote = /^#@(["'])/.exec(prefix)?.[1];
+        if (quote && /["']$/.test(value) && after.startsWith(quote)) after = after.slice(1); // reuse the closing quote
         const newLines = lines.slice();
-        newLines[cursorLine] = before.slice(0, start) + value + line.slice(cursorCol);
-        return { lines: newLines, cursorLine, cursorCol: start + value.length };
+        newLines[cursorLine] = before.slice(0, start) + value + after;
+        // Inside a quoted directory, stay before the closing quote so the path can continue.
+        const end = start + value.length - (/\/["']$/.test(value) ? 1 : 0);
+        return { lines: newLines, cursorLine, cursorCol: end };
       },
       shouldTriggerFileCompletion(lines, cursorLine, cursorCol) {
         return current.shouldTriggerFileCompletion?.(lines, cursorLine, cursorCol) ?? true; // built-in decides

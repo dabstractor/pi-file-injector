@@ -124,7 +124,7 @@ Images are matched by their real bytes, not just the extension. A text file rena
 
 ## Syntax
 
-`#@<path>` is the trigger `#@` followed by a path. The path is a run of non-whitespace characters.
+`#@<path>` is the trigger `#@` followed by a path. The path is a run of non-whitespace characters, or a quoted or backslash-escaped path if it contains spaces (`#@"my file.txt"`, `#@my\ file.txt`).
 
 **Where it matches:** at the start of the prompt, or right after a non-word character (a space, `(`, `[`, `>`, etc.). It does not match mid-word, so `foo#@bar` injects nothing. This holds in any language: `café#@x`, `Öster#@x`, and `日本語#@x` inject nothing.
 
@@ -203,7 +203,7 @@ URL injection is on by default. Set `enableUrls` to `false` to disable **all** n
 ## Limits
 
 - **No size knob.** `#@` has no user-facing size setting. Oversize text files are delivered as a head block (first ~8 KB) plus a paging directive; the model reads the rest via the `read` tool. The model never holds a file larger than its context window all at once — that is a property of the medium, not of this extension.
-- **No spaces in paths.** A space ends the path, so `#@my file.txt` injects a file named `my`. Use the `read` tool for files with spaces.
+- **Spaces need quotes or backslashes.** Write `#@"my file.txt"`, `#@'my file.txt'` or `#@my\ file.txt`. Line ranges go after the closing quote: `#@"my file.txt":10-15`. An unquoted space ends the path. Tab completion works in all three forms and adds quotes when a path needs them. A quoted or escaped path that doesn't exist gives a `file not found` warning. `%20` is not decoded, since it can be part of a real filename.
 - **No directories.** `#@src/` is left as-is. Use a `read` or `ls` tool.
 - **No globs.** `#@src/*.ts` is a literal path, not a pattern. It resolves only if a file named `*.ts` exists.
 - **A backtick right after `#@` blocks it.** Inside a code span like `` `#@a.ts` ``, nothing is injected. To suppress `#@` anywhere, write `# @` with a space.

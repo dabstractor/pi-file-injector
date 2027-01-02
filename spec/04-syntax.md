@@ -10,7 +10,7 @@
 
 - The literal two-character trigger `#@`, immediately followed by a path token.
 - **Optional line-range suffix** `:N` / `:N-M` — 1-indexed, inclusive, parsed after §4.3 trimming with exact-path-wins precedence; fully specified in §17.
-- **`<path>`** = a maximal run of non-whitespace characters (`\S+`), then trailing sentence punctuation is trimmed (see §4.3).
+- **`<path>`** = a maximal run of non-whitespace characters (`\S+`), or a quoted/escaped path with spaces (§4.4), then, if unquoted, trailing sentence punctuation is trimmed (see §4.3).
 - The trigger must appear at **start-of-string** or **after a non-word character** (so `foo#@bar` mid-word does *not* trigger).
 
 ### 4.2 Detection regex
@@ -45,7 +45,7 @@ For cleaned token `p` in the **user prompt**:
 
 > **No extension shorthand here.** Top-level user tokens are exact-match only — a `#@PRD` with no bare `PRD` file is left verbatim (it does **not** fall back to `PRD.md`). The `.md`/`.markdown` shorthand is a markdown-import convenience (§4.5); at the prompt the user has path autocomplete (§14) and types the full name.
 >
-> **Known limitation (document, do not fix):** paths containing spaces cannot be expressed (a space ends the token). Users with such files use the `read` tool.
+> **Paths with spaces:** quoted (`#@"my file.txt"`, `#@'my file.txt'`, optional `:N`/`:N-M` after the closing quote) or backslash-escaped (`#@my\ file.txt`). Quoted text is literal. Escaped text is tried as written, then unescaped. An unquoted, unescaped space ends the token. Markdown imports use the same forms.
 
 ### 4.5 Markdown import directives (same grammar, narrower rules)
 

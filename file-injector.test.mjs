@@ -1111,6 +1111,19 @@ await runCase("A3", "A3 — plain @ autocomplete: guard stale menus and preserve
   check("See @src/in", "@src/i", "@src/index.ts", "See @src/index.ts ");
   check('@"my fi', '@"my', '@"my file.ts"', '@"my file.ts" ');
   check("@idx", "@idx", "@src/index.ts", "@src/index.ts "); // fresh fuzzy match
+  check('#@"my fi', '#@"my', '#@"my file.ts"', '#@"my file.ts"'); // stale menu, quoted
+  // A directory stays open for more typing, and its closing quote is reused on the next pick.
+  const dir = provider.applyCompletion(["#@my"], 0, 4, { value: '#@"my dir/"', label: "" }, "#@my");
+  assert(dir.lines[0] === '#@"my dir/"' && dir.cursorCol === 10, JSON.stringify(dir));
+  const file = provider.applyCompletion(dir.lines, 0, 10, { value: '#@"my dir/a b.ts"', label: "" }, '#@"my dir/');
+  assert(file.lines[0] === '#@"my dir/a b.ts"' && file.cursorCol === 17, JSON.stringify(file));
+  // A space inside an open quote keeps the #@ completion active.
+  let seen;
+  const wrapped = (await (async () => { let f; await captureHandler("session_start").cb({}, { cwd: TMPDIR, ui: { addAutocompleteProvider: (w) => { f = w; } } }); return f; })())({
+    getSuggestions: async (lines) => { seen = lines[0]; return { prefix: '@"my fi', items: [{ value: '@"my file.ts"', label: "" }] }; },
+  });
+  const sug = await wrapped.getSuggestions(['#@"my fi'], 0, 8, {});
+  assert(seen === ' @"my fi' && sug.prefix === '#@"my fi' && sug.items[0].value === '#@"my file.ts"', JSON.stringify({ seen, sug }));
 });
 
 // ── PAGED DELIVERY (PRD §5.5) — budget-aware inline-vs-paged ────────────────────────────
